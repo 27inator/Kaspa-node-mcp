@@ -10,7 +10,7 @@
 - **Durable docs:** `README.md` (security model, env reference) · `AGENTS.md` (commands, invariants, authority rules)
 
 ## 2. Live Implementation & Verification Status
-- **Completed & verified:** network selection is now `KASPA_NETWORK` → node-reported network → `testnet-10`, with `testnet-14` added. `npm test` (build + 11 suites) passed in 13.0s on Node v22.15.0, 2026-12-24, at `15436e8`. All suites use a dead endpoint or the mock transaction service.
+- **Completed & verified:** network selection is `KASPA_NETWORK` → node-reported testnet → `testnet-10`, with `testnet-14` added; a mainnet node without `KASPA_NETWORK=mainnet` is refused. `npm test` (build + 11 suites) passed in 13.0s on Node v22.15.0, 2026-12-24, at `15436e8`. All suites use a dead endpoint or the mock transaction service.
 - **Unverified:** node-network detection against a live node (the post-connect `getServerInfo` hook in `src/services/kaspa-client.ts` is covered only by calling `noteNodeNetwork()` directly); any other behaviour against a live node; the `tests/manual/` scripts; `test-wallet-store.mjs` (not in the runner, not executed).
 - **In progress:** nothing.
 
@@ -27,11 +27,11 @@
   - `README.md` names legacy test files (`test-full-workflow.mjs`, `test-v110.mjs`, `test-kasdk.mjs`, root `test-wallet.mjs`) that are no longer in the tree; the survivors live in `tests/manual/`.
   - `test-audit-rate-limit.mjs` passes but prints `audit serialize failed for rate_limited: Do not know how to serialize a BigInt`; not yet determined whether that is an intended test case.
 - **Active risks:**
-  - With `KASPA_NETWORK` unset, an env-key wallet follows whatever network the node reports, including mainnet. Human approval still gates every broadcast and the preview names the network.
+  - The mainnet gate covers auto-detection only. A wallet file created with `network: "mainnet"` (a `kaspa_generate_mnemonic` argument) still unlocks on mainnet without `KASPA_NETWORK=mainnet`.
   - Provenance of `vendor/kaspa-wasm` (which rusty-kaspa branch it was built from) is not recorded, so TN10 consensus compatibility is unverified.
   - Band 4 code has had no independent review recorded in this repository.
 - **Live open questions for the owner:**
-  - Should mainnet require an explicit `KASPA_NETWORK=mainnet` instead of being auto-followed from the node?
+  - Should the mainnet gate also apply to encrypted wallet files and to the `network` argument of `kaspa_generate_mnemonic`?
   - Merge `hardening` to `main` now, or after an independent review?
 
 ## 5. Next Recommended Action

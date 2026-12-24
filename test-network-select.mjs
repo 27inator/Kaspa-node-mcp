@@ -1,8 +1,8 @@
 /**
  * Network selection for wallet operations (services/wallet.ts).
  *
- * Order under test: KASPA_NETWORK → network reported by the node →
- * testnet-10 fallback. No Kaspa node is contacted; noteNodeNetwork() is
+ * Order under test: KASPA_NETWORK → testnet reported by the node →
+ * testnet-10 fallback. Mainnet is never auto-followed. No Kaspa node is contacted; noteNodeNetwork() is
  * called directly to stand in for the client's post-connect report.
  */
 
@@ -55,27 +55,46 @@ function check(name, ok, detail = "") {
   check("unset + no node report → testnet-10", ok, `${r.network}/${r.source}`);
 }
 
-// 3. Node reports mainnet → resolution follows it, and the wallet that was
-//    built on the fallback is rebuilt with a mainnet address.
+// 3. Node reports mainnet with KASPA_NETWORK unset → fail closed. The
+//    wallet built on the fallback is dropped and nothing replaces it.
 {
   const before = getWallet().getAddress();
   noteNodeNetwork("mainnet");
+  let resolveErr, walletErr;
+  try { resolveNetwork(); } catch (e) { resolveErr = e; }
+  try { getWallet(); } catch (e) { walletErr = e; }
+  const ok =
+    before.startsWith("kaspatest:") &&
+    /KASPA_NETWORK=mainnet/.test(resolveErr?.message ?? "") &&
+    /KASPA_NETWORK=mainnet/.test(walletErr?.message ?? "");
+  check("mainnet node without KASPA_NETWORK=mainnet → no wallet", ok, walletErr ? walletErr.message : "no throw");
+}
+
+// 3b. Explicit KASPA_NETWORK=mainnet on a mainnet node → mainnet wallet.
+{
+  process.env.KASPA_NETWORK = "mainnet";
   const r = resolveNetwork();
   const w = getWallet();
-  const ok =
-    r.network === "mainnet" &&
-    r.source === "node" &&
-    w.getNetworkId() === "mainnet" &&
-    w.getAddress().startsWith("kaspa:") &&
-    before.startsWith("kaspatest:");
-  check("node reports mainnet → fallback wallet rebuilt on mainnet", ok, `${r.network}/${r.source}`);
+  const ok = r.source === "env" && w.getNetworkId() === "mainnet" && w.getAddress().startsWith("kaspa:");
+  check("KASPA_NETWORK=mainnet → mainnet wallet", ok, `${r.network}/${r.source}`);
+  delete process.env.KASPA_NETWORK;
+  clearWalletInstance();
+}
+
+// 3c. Node reports a testnet → followed.
+{
+  noteNodeNetwork("testnet-12");
+  const r = resolveNetwork();
+  const w = getWallet();
+  const ok = r.network === "testnet-12" && r.source === "node" && w.getNetworkId() === "testnet-12";
+  check("node reports testnet-12 → followed", ok, `${r.network}/${r.source}`);
 }
 
 // 4. Unsupported node network is ignored (previous detection stands).
 {
   noteNodeNetwork("devnet");
   const r = resolveNetwork();
-  check("unsupported node network ignored", r.network === "mainnet" && r.source === "node", r.network);
+  check("unsupported node network ignored", r.network === "testnet-12" && r.source === "node", r.network);
 }
 
 // 5. Explicit KASPA_NETWORK beats the node report.

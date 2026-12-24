@@ -4,8 +4,9 @@
  * Supports BIP39 mnemonic and raw private key input.
  *
  * Network selection (see resolveNetwork): an explicit KASPA_NETWORK wins,
- * otherwise the wallet follows the network the connected node reports,
- * otherwise it falls back to testnet-10.
+ * otherwise the wallet follows the testnet the connected node reports,
+ * otherwise it falls back to testnet-10. Mainnet is never auto-followed:
+ * it requires KASPA_NETWORK=mainnet.
  */
 
 import * as kaspa from "kaspa-wasm";
@@ -147,7 +148,9 @@ export type NetworkSource = "env" | "node" | "default";
 /**
  * Decide which network wallet operations use:
  *   1. KASPA_NETWORK, if set (throws if unsupported)
- *   2. the network the connected node reported
+ *   2. the network the connected node reported — testnets only; a mainnet
+ *      node without KASPA_NETWORK=mainnet throws, so real funds are never
+ *      reached by auto-detection
  *   3. FALLBACK_NETWORK (testnet-10)
  */
 export function resolveNetwork(): { network: NetworkTypeName; source: NetworkSource } {
@@ -159,6 +162,12 @@ export function resolveNetwork(): { network: NetworkTypeName; source: NetworkSou
       );
     }
     return { network: env, source: "env" };
+  }
+  if (nodeNetwork === "mainnet") {
+    throw new Error(
+      "The connected node is on mainnet. Wallet use on mainnet requires an explicit " +
+        "KASPA_NETWORK=mainnet; set it and restart."
+    );
   }
   if (nodeNetwork) return { network: nodeNetwork, source: "node" };
   return { network: FALLBACK_NETWORK, source: "default" };

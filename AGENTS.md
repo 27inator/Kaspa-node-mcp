@@ -37,7 +37,7 @@ Run from the repository root.
 - **Gotchas:**
   - Kaspa wRPC is Borsh over WebSocket, not JSON over HTTP. Do not `curl` a wRPC endpoint.
   - Some suites do not override `HOME`, so `npm test` appends to the real `~/.kaspa-mcp/audit.log` (observed 2026-12-24: file grew during a run). `test-wallet-store.mjs` also uses the real home directory.
-  - Wallet network is resolved in one place, `resolveNetwork()` in `src/services/wallet.ts`: `KASPA_NETWORK` → network reported by the connected node → `testnet-10`. With `KASPA_NETWORK` unset, pointing at a mainnet node puts an env-key wallet on mainnet. Add networks only via `SUPPORTED_NETWORKS` there.
+  - Wallet network is resolved in one place, `resolveNetwork()` in `src/services/wallet.ts`: `KASPA_NETWORK` → testnet reported by the connected node → `testnet-10`. Mainnet is never auto-followed: on a mainnet node it throws unless `KASPA_NETWORK=mainnet`. Keep that fail-closed. Add networks only via `SUPPORTED_NETWORKS` there.
   - The vendored `kaspa-wasm` must match the consensus rules of the target network; its build provenance is not recorded in this repo.
 
 ## Security & Authorization Requirements *(Enforced Technically Outside Markdown)*

@@ -164,7 +164,7 @@ The legacy `TRANSPORT=http` flag is gone — the server exits 1 if it sees it wi
 | Variable | Default | Purpose |
 |---|---|---|
 | `KASPA_ENDPOINT` | `ws://127.0.0.1:17210` | wRPC Borsh WebSocket URL |
-| `KASPA_NETWORK` | *(auto)* | `mainnet` / `testnet-10` (primary) · `testnet-11` / `testnet-12` / `testnet-14` (opt-in). If unset, the wallet follows the network the connected node reports; if the node has not answered yet, it falls back to `testnet-10`. If set and the node disagrees, `KASPA_NETWORK` wins and a warning is logged. |
+| `KASPA_NETWORK` | *(auto)* | `mainnet` / `testnet-10` (primary) · `testnet-11` / `testnet-12` / `testnet-14` (opt-in). If unset, the wallet follows the testnet the connected node reports; if the node has not answered yet, it falls back to `testnet-10`. **Mainnet is never auto-followed:** on a mainnet node, wallet tools error until `KASPA_NETWORK=mainnet` is set. If set and the node disagrees, `KASPA_NETWORK` wins and a warning is logged. |
 | `KASPA_ACCOUNT_INDEX` | `0` | BIP44 account index |
 | `KASPA_MNEMONIC` |  | BIP39 phrase (alternative to encrypted file) |
 | `KASPA_PRIVATE_KEY` |  | Raw hex private key (unsaveable) |
@@ -275,7 +275,7 @@ What each covers:
 |---|---|
 | `test-http-security.mjs` | HTTP middleware: 401/403/413, body cap, host/origin checks, init round-trip, concurrent-init race fix |
 | `test-validation.mjs` | Zod schemas: address shape/checksum, hash length, payload cap, sompi cap |
-| `test-network-select.mjs` | Wallet network selection: `KASPA_NETWORK` → node-reported network → `testnet-10` fallback; testnet-14 accepted; env-pinned and explicitly activated wallets are not swapped |
+| `test-network-select.mjs` | Wallet network selection: `KASPA_NETWORK` → node-reported testnet → `testnet-10` fallback; mainnet node without `KASPA_NETWORK=mainnet` refused; testnet-14 accepted; env-pinned and explicitly activated wallets are not swapped |
 | `test-tx-split.mjs` | `transaction.ts` split: build/sign separation, drift guards, type checks, recipient validation, cap enforcement |
 | `test-wallet-unlock.mjs` | Startup unlock: no-flag → no prompt; env-first ordering; wrong-password resilience |
 | `test-tool-gates.mjs` | `tools/list` advertising matches `KASPA_ENABLE_SIGNING` / `KASPA_ENABLE_WALLET_SETUP` |
