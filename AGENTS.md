@@ -32,6 +32,7 @@ Run from the repository root.
 - **Confirm tokens** are single-use with a 5-minute TTL, consumed atomically, bound to a digest that includes a server nonce. The signing rate limit fires before the pending entry is consumed.
 - **Secrets never travel as tool arguments or tool results.** Passwords come from env or `/dev/tty`; the mnemonic is shown only on `/dev/tty`. Do not reintroduce `kaspa_load_wallet` or any password parameter.
 - **Spend cap** (`KASPA_MAX_SOMPI_PER_TX`) applies to amount plus priority fee, in both `buildPreview` and `signAndSubmit`.
+- **The node decides where coins move, not the wallet's label.** A node ignores address prefixes, so `preflight()` in `src/services/transaction.ts` calls `assertNodeMatchesWallet()` on the connection that will broadcast and refuses unless the node reports the wallet's exact network. Never bypass it, and never treat an unknown node network as "probably fine": `KaspaWrpcClient.getNodeNetworkId()` throws rather than guess, and forgets its answer when the socket drops.
 - **Audit log** is append-only; tokens appear only as `sha256[:16]` hashes, and the central redactor in `src/services/audit.ts` must keep covering nested keys.
 - **HTTP** binds `127.0.0.1` only; rate limit runs before auth, body cap after auth.
 - **Gotchas:**
