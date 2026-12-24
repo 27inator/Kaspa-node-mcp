@@ -21,9 +21,8 @@ const KASPA_TEST_MNEMONIC =
 process.env.KASPA_MNEMONIC = KASPA_TEST_MNEMONIC;
 process.env.KASPA_NETWORK = "testnet-12";
 
-const { buildPreview, signAndSubmit, sendKaspa } = await import(
-  "./dist/services/transaction.js"
-);
+const { buildPreview, signAndSubmit, sendKaspa, isSpendable, COINBASE_MATURITY_DAA } =
+  await import("./dist/services/transaction.js");
 const { getWallet, setWalletInstance, KaspaWallet, clearWalletInstance } =
   await import("./dist/services/wallet.js");
 
@@ -315,6 +314,21 @@ function check(name, ok, detail = "") {
     !!ok,
     err ? err.message : "no throw"
   );
+}
+
+// Coin selection: immature mining rewards are never spendable; ordinary
+// outputs always are. (Found live: a node rejects a tx that spends a
+// coinbase output before it matures.)
+{
+  const now = 5000n;
+  const ok =
+    isSpendable({ amount: 1n, isCoinbase: false, blockDaaScore: now }, now) &&
+    isSpendable({ amount: 1n }, now) &&
+    isSpendable({ amount: 1n, isCoinbase: true, blockDaaScore: now - COINBASE_MATURITY_DAA }, now) &&
+    !isSpendable({ amount: 1n, isCoinbase: true, blockDaaScore: now - COINBASE_MATURITY_DAA + 1n }, now) &&
+    !isSpendable({ amount: 1n, isCoinbase: true, blockDaaScore: now }, now) &&
+    !isSpendable({ amount: 1n, isCoinbase: true }, now);
+  check("coin selection: immature coinbase outputs excluded", ok);
 }
 
 clearWalletInstance();

@@ -24,7 +24,7 @@
 import * as kaspa from "kaspa-wasm";
 import { getWallet } from "./wallet.js";
 import { policy } from "./policy.js";
-import { validateKaspaAddress } from "./address-validator.js";
+import { validateKaspaAddress, prefixForNetworkId } from "./address-validator.js";
 
 const {
   Generator,
@@ -60,6 +60,25 @@ if (TX_MOCK) {
 // errors from the Generator.
 const MIN_OUTPUT_SOMPI = 10_000_000n; // 0.1 KAS
 
+// Coinbase (mining reward) outputs cannot be spent until they mature; a tx
+// spending one earlier is rejected by the node. Consensus maturity is 100
+// seconds of blocks, i.e. 1000 DAA at 10 blocks per second. Using the 10 BPS
+// figure everywhere is conservative on slower networks: a reward is merely
+// held back a little longer, never spent too early.
+export const COINBASE_MATURITY_DAA = 1000n;
+
+export interface UtxoLike {
+  amount: bigint;
+  isCoinbase?: boolean;
+  blockDaaScore?: bigint;
+}
+
+export function isSpendable(entry: UtxoLike, virtualDaaScore: bigint): boolean {
+  if (!entry.isCoinbase) return true;
+  if (typeof entry.blockDaaScore !== "bigint") return false;
+  return entry.blockDaaScore + COINBASE_MATURITY_DAA <= virtualDaaScore;
+}
+
 // ── Shared input validation ───────────────────────────────────────────
 //
 // signAndSubmit() is a load-bearing signing boundary. Even though Phase 3
@@ -93,7 +112,7 @@ function checkAmounts(amountSompi: bigint, priorityFeeSompi: bigint): void {
   if (amountSompi < MIN_OUTPUT_SOMPI) {
     throw new Error(
       `amount too small: minimum is 0.1 KAS (${MIN_OUTPUT_SOMPI} sompi) ` +
-        `due to TN12 storage mass rules`
+        `due to storage mass rules`
     );
   }
   // Cap applies to total spend so a high fee can't bypass the limit.
@@ -132,8 +151,7 @@ function checkPayload(payload: unknown): void {
  */
 function checkRecipient(to: unknown, networkId: string): void {
   assertString("to", to);
-  const expectedPrefix: "kaspa" | "kaspatest" =
-    networkId === "mainnet" ? "kaspa" : "kaspatest";
+  const expectedPrefix = prefixForNetworkId(networkId);
   try {
     validateKaspaAddress(to, expectedPrefix);
   } catch (e) {
@@ -265,27 +283,37 @@ async function preflight(
   const rpc = await createRpcClient();
 
   try {
-    const { isSynced } = await rpc.getServerInfo();
+    const { isSynced, virtualDaaScore } = await rpc.getServerInfo();
     if (!isSynced) {
       throw new Error("node is not synced — cannot submit transactions");
     }
 
-    const { entries } = await rpc.getUtxosByAddresses([
+    const { entries: allEntries } = await rpc.getUtxosByAddresses([
       new Address(senderAddress),
     ]);
-    if (!entries || entries.length === 0) {
+    if (!allEntries || allEntries.length === 0) {
       throw new Error(
         `no UTXOs available for address ${senderAddress}. Fund the wallet first.`
       );
     }
 
-    const totalBalance = (entries as Array<{ amount: bigint }>).reduce(
+    // Drop mining rewards that have not matured yet (see COINBASE_MATURITY_DAA).
+    const entries = (allEntries as UtxoLike[]).filter((e) =>
+      isSpendable(e, BigInt(virtualDaaScore))
+    );
+    const immatureSompi = (allEntries as UtxoLike[]).reduce(
       (sum, e) => sum + e.amount,
       0n
-    );
+    ) - entries.reduce((sum, e) => sum + e.amount, 0n);
+    const immatureNote =
+      immatureSompi > 0n
+        ? ` (${sompiToKaspaString(immatureSompi)} KAS more is immature mining reward, not spendable yet)`
+        : "";
+
+    const totalBalance = entries.reduce((sum, e) => sum + e.amount, 0n);
     if (totalBalance < amountSompi + priorityFeeSompi) {
       throw new Error(
-        `insufficient balance: have ${sompiToKaspaString(totalBalance)} KAS, ` +
+        `insufficient balance: have ${sompiToKaspaString(totalBalance)} KAS spendable${immatureNote}, ` +
           `need at least ${sompiToKaspaString(amountSompi)} KAS + fees`
       );
     }
@@ -369,14 +397,29 @@ export async function buildPreview(args: {
     // GeneratorSummary without producing PendingTransaction handles, which
     // is exactly the shape we want for preview (no WASM objects need to
     // outlive this call).
-    const summary = await estimateTransactions({
-      entries: ctx.entries as never,
-      outputs: [{ address: to, amount: amountSompi }],
-      priorityFee: priorityFeeSompi,
-      changeAddress: ctx.senderAddress,
-      networkId,
-      ...(payload ? { payload: hexToBytes(payload) } : {}),
-    });
+    let summary: Awaited<ReturnType<typeof estimateTransactions>>;
+    try {
+      summary = await estimateTransactions({
+        entries: ctx.entries as never,
+        outputs: [{ address: to, amount: amountSompi }],
+        priorityFee: priorityFeeSompi,
+        changeAddress: ctx.senderAddress,
+        networkId,
+        ...(payload ? { payload: hexToBytes(payload) } : {}),
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/storage mass/i.test(msg)) {
+        // Kaspa penalises very small outputs. The usual cause here is that
+        // the amount is close to the balance, leaving tiny change.
+        throw new Error(
+          `${msg}: this send would leave change that is too small to be a valid output ` +
+            `(roughly under ${sompiToKaspaString(MIN_OUTPUT_SOMPI)} KAS). Send a smaller amount ` +
+            `so at least that much is left over.`
+        );
+      }
+      throw e;
+    }
 
     const feeSompi = BigInt(summary.fees);
     const total = Number(summary.transactions);

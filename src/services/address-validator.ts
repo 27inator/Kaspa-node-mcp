@@ -11,7 +11,7 @@ import * as kaspa from "kaspa-wasm";
 
 const { Address, NetworkType } = kaspa;
 
-export type KaspaAddressPrefix = "kaspa" | "kaspatest";
+export type KaspaAddressPrefix = "kaspa" | "kaspatest" | "kaspadev" | "kaspasim";
 
 /**
  * Validate a Kaspa address by constructing a kaspa.Address (which runs
@@ -40,10 +40,24 @@ export function validateKaspaAddress(
   return parsed;
 }
 
-/**
- * Map a wallet's NetworkType to the matching CashAddr prefix.
- * Mainnet → "kaspa", everything else (testnet-*) → "kaspatest".
- */
+/** Map a wallet's NetworkType to the matching CashAddr prefix. */
 export function prefixForNetwork(network: kaspa.NetworkType): KaspaAddressPrefix {
-  return network === NetworkType.Mainnet ? "kaspa" : "kaspatest";
+  switch (network) {
+    case NetworkType.Mainnet:
+      return "kaspa";
+    case NetworkType.Devnet:
+      return "kaspadev";
+    case NetworkType.Simnet:
+      return "kaspasim";
+    default:
+      return "kaspatest";
+  }
+}
+
+/** Same mapping from a network id string ("mainnet", "testnet-10", "devnet", "simnet"). */
+export function prefixForNetworkId(networkId: string): KaspaAddressPrefix {
+  if (networkId === "mainnet") return "kaspa";
+  if (networkId === "devnet") return "kaspadev";
+  if (networkId === "simnet") return "kaspasim";
+  return "kaspatest";
 }

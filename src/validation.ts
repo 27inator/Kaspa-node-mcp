@@ -13,6 +13,7 @@
 import { z } from "zod";
 import { policy } from "./services/policy.js";
 import type { NetworkTypeName } from "./services/wallet.js";
+import { prefixForNetworkId, type KaspaAddressPrefix } from "./services/address-validator.js";
 
 // ── Address ────────────────────────────────────────────────────────────
 
@@ -27,8 +28,8 @@ export type SupportedNetwork = NetworkTypeName;
 // NOT rely on this schema alone for transaction safety.
 const KASPA_BECH32_CHARSET = /^[qpzry9x8gf2tvdw0s3jn54khce6mua7l]+$/i;
 
-function networkPrefix(net: SupportedNetwork): "kaspa" | "kaspatest" {
-  return net === "mainnet" ? "kaspa" : "kaspatest";
+function networkPrefix(net: SupportedNetwork): KaspaAddressPrefix {
+  return prefixForNetworkId(net);
 }
 
 /**
@@ -131,8 +132,8 @@ export const kaspaAddressLooseSchema = z
   .min(`kaspa:`.length + 1 + 50, "address too short")
   .max(`kaspatest:`.length + 1 + 120, "address too long")
   .refine(
-    (s) => s.startsWith("kaspa:") || s.startsWith("kaspatest:"),
-    "address must start with 'kaspa:' (mainnet) or 'kaspatest:' (testnet)"
+    (s) => /^(kaspa|kaspatest|kaspadev|kaspasim):/.test(s),
+    "address must start with 'kaspa:' (mainnet), 'kaspatest:' (testnet), 'kaspadev:' (devnet) or 'kaspasim:' (simnet)"
   )
   .refine((s) => {
     const colon = s.indexOf(":");

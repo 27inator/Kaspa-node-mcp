@@ -5,8 +5,8 @@
  * Read-only blockchain queries plus wallet/signing tools gated behind
  * explicit operator opt-in. See README for the full security model.
  *
- * Network-agnostic: mainnet and testnet-10 are the primary targets;
- * testnet-11, testnet-12 and testnet-14 are also accepted.
+ * Network-agnostic: mainnet and testnet-10 are the primary targets; any
+ * other testnet (testnet-12, testnet-14, ...), devnet and simnet also work.
  *
  * Wallet activation (in order of preference):
  *   1. Encrypted file at ~/.kaspa-mcp/wallet.enc, unlocked at startup via

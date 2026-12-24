@@ -6,7 +6,7 @@ Gives AI agents (Claude Code, OpenClaw, etc.) the ability to query the Kaspa blo
 
 ## What's in the box
 
-- **Read-only queries** against any Kaspa network — mainnet and testnet-10 are the primary targets; testnet-11/-12/-14 also work
+- **Read-only queries** against any Kaspa network — mainnet and testnet-10 are the primary targets; any other testnet (testnet-12, testnet-14, …), devnet and simnet also work
 - **BIP39/BIP44 wallet** with AES-256-GCM + scrypt encrypted persistence
 - **Hardened HTTP transport** (off by default; loopback-only, bearer-auth, Host/Origin allowlist)
 - **Two-step signing** — the model proposes, the *user* approves via MCP elicitation or a `/dev/tty` prompt
@@ -164,7 +164,7 @@ The legacy `TRANSPORT=http` flag is gone — the server exits 1 if it sees it wi
 | Variable | Default | Purpose |
 |---|---|---|
 | `KASPA_ENDPOINT` | `ws://127.0.0.1:17210` | wRPC Borsh WebSocket URL |
-| `KASPA_NETWORK` | *(auto)* | `mainnet` / `testnet-10` (primary) · `testnet-11` / `testnet-12` / `testnet-14` (opt-in). If unset, the wallet follows the testnet the connected node reports; if the node has not answered yet, it falls back to `testnet-10`. **Mainnet always requires `KASPA_NETWORK=mainnet`:** it is never auto-followed from a node, a wallet file stored as mainnet is not activated at unlock, and `kaspa_generate_mnemonic` refuses `network: "mainnet"` without it. If set and the node disagrees, `KASPA_NETWORK` wins and a warning is logged. |
+| `KASPA_NETWORK` | *(auto)* | `mainnet`, `testnet-<n>` (e.g. `testnet-10`, `testnet-12`, `testnet-14`), `devnet`, `simnet`. If unset, the wallet follows the network the connected node reports (new wallets from `kaspa_generate_mnemonic` included); if the node has not answered yet, it falls back to `testnet-10`. **Mainnet always requires `KASPA_NETWORK=mainnet`:** it is never auto-followed from a node, a wallet file stored as mainnet is not activated at unlock, and `kaspa_generate_mnemonic` refuses `network: "mainnet"` without it. If set and the node disagrees, `KASPA_NETWORK` wins and a warning is logged. |
 | `KASPA_ACCOUNT_INDEX` | `0` | BIP44 account index |
 | `KASPA_MNEMONIC` |  | BIP39 phrase (alternative to encrypted file) |
 | `KASPA_PRIVATE_KEY` |  | Raw hex private key (unsaveable) |
@@ -275,7 +275,7 @@ What each covers:
 |---|---|
 | `test-http-security.mjs` | HTTP middleware: 401/403/413, body cap, host/origin checks, init round-trip, concurrent-init race fix |
 | `test-validation.mjs` | Zod schemas: address shape/checksum, hash length, payload cap, sompi cap |
-| `test-network-select.mjs` | Wallet network selection: `KASPA_NETWORK` → node-reported testnet → `testnet-10` fallback; mainnet refused without `KASPA_NETWORK=mainnet` on every path (node report, wallet file, generate argument); testnet-14 accepted; env-pinned and explicitly activated wallets are not swapped |
+| `test-network-select.mjs` | Wallet network selection: `KASPA_NETWORK` → node-reported network → `testnet-10` fallback; any testnet / devnet / simnet id accepted with the right address prefix; mainnet refused without `KASPA_NETWORK=mainnet` on every path (node report, wallet file, generate argument); testnet-14 accepted; env-pinned and explicitly activated wallets are not swapped |
 | `test-tx-split.mjs` | `transaction.ts` split: build/sign separation, drift guards, type checks, recipient validation, cap enforcement |
 | `test-wallet-unlock.mjs` | Startup unlock: no-flag → no prompt; env-first ordering; wrong-password resilience |
 | `test-tool-gates.mjs` | `tools/list` advertising matches `KASPA_ENABLE_SIGNING` / `KASPA_ENABLE_WALLET_SETUP` |
@@ -285,7 +285,36 @@ What each covers:
 | `test-send-confirm-http.mjs` | Real wire two-request HTTP round-trip: token from request 1 is consumable in request 2 |
 | `test-audit-rate-limit.mjs` | Token bucket, audit JSONL + chmod 600, bucketed rate-limit auditing, scrubber depth cap + circular survival, redactor on compound/nested keys |
 
-The legacy `test-wallet.mjs`, `test-full-workflow.mjs`, `test-smoke.mjs`, `test-tn12-wasm.mjs`, `test-v110.mjs`, `test-kasdk.mjs` files predate the hardening pass. Some reference the removed `kaspa_load_wallet` / inline-password flow. They are kept as historical manual smoke tests against a live node; the eleven files above are the supported automated suite.
+### Manual live checks (real node, real coins)
+
+Two scripts under `tests/manual/` drive the real server over MCP against a live node. They are not part of `npm test`.
+
+```bash
+npm run build
+
+# Generate a wallet on whatever network the node is on (needs a real terminal;
+# use a scratch HOME so your real ~/.kaspa-mcp/wallet.enc is untouched)
+HOME="$(mktemp -d)" KASPA_WALLET_PASSWORD="test-password" \
+  node tests/manual/live-generate.mjs --endpoint ws://127.0.0.1:17210
+
+# Preview → approve → sign → broadcast → wait for the recipient's balance.
+# Without --approve it stops after the preview and broadcasts nothing.
+KASPA_MNEMONIC="..." node tests/manual/live-send.mjs \
+  --endpoint wss://<public-node>/kaspa/testnet-10/wrpc/borsh --amount 0.3 --approve
+```
+
+`live-send.mjs` refuses to run against mainnet. `--endpoint` takes a local `ws://` URL or a public `wss://` one.
+
+The other files in `tests/manual/` (`test-wallet.mjs`, `test-smoke.mjs`, `test-tn12-wasm.mjs`) predate the hardening pass and reference removed tools; they are kept only as history.
+
+### Vendored `kaspa-wasm`
+
+`vendor/kaspa-wasm` is `kaspa-wasm@1.2.0-toc.2`, built from rusty-kaspa tag `tn10-toc2`; see `vendor/kaspa-wasm/PROVENANCE.md`. It must carry the fee and mass rules of the node you talk to: the older 1.1.0 build computed fees 100x too low for a Toccata node, which rejected every transaction.
+
+### Spending rules worth knowing
+
+- **Mining rewards** are skipped by coin selection until they mature (1000 DAA). The error message says how much is immature.
+- **Tiny change is not allowed.** A send that would leave less than about 0.1 KAS as change is rejected with an explanation; send a smaller amount.
 
 ## License
 

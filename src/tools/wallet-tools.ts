@@ -25,7 +25,8 @@ import {
   setWalletInstance,
   KaspaWallet,
   type NetworkTypeName,
-  SUPPORTED_NETWORKS,
+  SUPPORTED_NETWORKS_HINT,
+  isSupportedNetwork,
   assertMainnetAllowed,
   resolveNetwork,
 } from "../services/wallet.js";
@@ -1012,10 +1013,15 @@ Returns:
           .optional()
           .describe("Number of words: 12 or 24 (default: 24)"),
         network: z
-          .enum(SUPPORTED_NETWORKS)
+          .custom<NetworkTypeName>(
+            (v) => typeof v === "string" && isSupportedNetwork(v),
+            `network must be one of: ${SUPPORTED_NETWORKS_HINT}`
+          )
           .optional()
           .describe(
-            "Network for address derivation (default: KASPA_NETWORK, else the connected node's network, else testnet-10)"
+            `Network for address derivation: ${SUPPORTED_NETWORKS_HINT}. ` +
+              "Default: KASPA_NETWORK, else the connected node's network, else testnet-10. " +
+              "mainnet requires KASPA_NETWORK=mainnet."
           ),
       },
       annotations: {

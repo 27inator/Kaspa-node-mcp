@@ -6,7 +6,7 @@
  * No JSON wRPC endpoint (--rpclisten-json) is needed.
  *
  * Network-agnostic: works with mainnet, testnet-10, testnet-11,
- * testnet-12, testnet-14, devnet — just point it at the right endpoint.
+ * any other testnet, devnet, simnet — just point it at the right endpoint.
  */
 
 import * as kaspa from "kaspa-wasm";

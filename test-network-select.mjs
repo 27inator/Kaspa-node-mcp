@@ -27,7 +27,8 @@ delete process.env.KASPA_NETWORK;
 delete process.env.KASPA_PRIVATE_KEY;
 
 const {
-  SUPPORTED_NETWORKS,
+  PRIMARY_NETWORKS,
+  isSupportedNetwork,
   FALLBACK_NETWORK,
   resolveNetwork,
   noteNodeNetwork,
@@ -51,14 +52,32 @@ function check(name, ok, detail = "") {
   console.log(`${ok ? "✓" : "✗"} ${name}${detail ? " — " + detail : ""}`);
 }
 
-// 1. Supported list: primaries first, opt-in testnets present.
+// 1. Network ids: primaries, any numbered testnet, devnet, simnet.
 {
+  const good = ["mainnet", "testnet-10", "testnet-11", "testnet-12", "testnet-14", "testnet-99", "devnet", "simnet"];
+  const bad = ["testnet", "testnet-", "Mainnet", "kaspa", "", "testnet-10 ", "bogusnet"];
   const ok =
-    SUPPORTED_NETWORKS[0] === "mainnet" &&
-    SUPPORTED_NETWORKS[1] === "testnet-10" &&
-    SUPPORTED_NETWORKS.includes("testnet-12") &&
-    SUPPORTED_NETWORKS.includes("testnet-14");
-  check("supported networks: mainnet, testnet-10 first; 12 and 14 present", ok, SUPPORTED_NETWORKS.join(","));
+    PRIMARY_NETWORKS[0] === "mainnet" &&
+    PRIMARY_NETWORKS[1] === "testnet-10" &&
+    good.every(isSupportedNetwork) &&
+    !bad.some(isSupportedNetwork);
+  check("network ids: mainnet, testnet-<n>, devnet, simnet accepted; junk rejected", ok);
+}
+
+// 1b. Address prefix per network type.
+{
+  const prefixes = Object.fromEntries(
+    ["testnet-10", "testnet-14", "devnet", "simnet"].map((net) => [
+      net,
+      KaspaWallet.fromMnemonic(KASPA_TEST_MNEMONIC, net, 0).getAddress().split(":")[0],
+    ]),
+  );
+  const ok =
+    prefixes["testnet-10"] === "kaspatest" &&
+    prefixes["testnet-14"] === "kaspatest" &&
+    prefixes["devnet"] === "kaspadev" &&
+    prefixes["simnet"] === "kaspasim";
+  check("address prefix follows network type", ok, JSON.stringify(prefixes));
 }
 
 // 2. Nothing set, node silent → testnet-10 fallback.
@@ -111,9 +130,18 @@ function check(name, ok, detail = "") {
 
 // 4. Unsupported node network is ignored (previous detection stands).
 {
-  noteNodeNetwork("devnet");
+  noteNodeNetwork("bogusnet");
   const r = resolveNetwork();
-  check("unsupported node network ignored", r.network === "testnet-12" && r.source === "node", r.network);
+  check("unrecognised node network ignored", r.network === "testnet-12" && r.source === "node", r.network);
+
+  noteNodeNetwork("devnet");
+  const d = resolveNetwork();
+  const w = getWallet();
+  check(
+    "node reports devnet → followed, kaspadev: address",
+    d.network === "devnet" && d.source === "node" && w.getAddress().startsWith("kaspadev:"),
+    `${d.network}/${d.source}`
+  );
 }
 
 // 5. Explicit KASPA_NETWORK beats the node report.
@@ -144,10 +172,10 @@ function check(name, ok, detail = "") {
 // 7. Invalid KASPA_NETWORK throws and names the supported set.
 {
   clearWalletInstance();
-  process.env.KASPA_NETWORK = "testnet-99";
+  process.env.KASPA_NETWORK = "testnet";
   let err;
   try { getWallet(); } catch (e) { err = e; }
-  const ok = err && /Invalid KASPA_NETWORK/.test(err.message) && /testnet-14/.test(err.message);
+  const ok = err && /Invalid KASPA_NETWORK/.test(err.message) && /devnet/.test(err.message);
   check("invalid KASPA_NETWORK rejected", !!ok, err ? err.message : "no throw");
 }
 
