@@ -26,6 +26,7 @@ import {
   KaspaWallet,
   type NetworkTypeName,
   SUPPORTED_NETWORKS,
+  assertMainnetAllowed,
   resolveNetwork,
 } from "../services/wallet.js";
 import { sendKaspa, buildPreview, signAndSubmit } from "../services/transaction.js";
@@ -161,6 +162,13 @@ export async function generateMnemonicHandler(args: {
 }): Promise<ToolTextResult> {
   const words = args.wordCount ?? 24;
   const net: NetworkTypeName = args.network ?? resolveNetwork().network;
+
+  // 0. Mainnet gate: a tool argument alone cannot create a mainnet wallet.
+  try {
+    assertMainnetAllowed(net);
+  } catch (e) {
+    return jsonResult({ error: e instanceof Error ? e.message : String(e) }, true);
+  }
 
   // 1. Refuse without TTY.
   if (!tty.isTtyAvailable()) {

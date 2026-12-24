@@ -11,6 +11,17 @@ import "./dist/services/setup.js"; // WebSocket polyfill (no-op on modern Node)
 const KASPA_TEST_MNEMONIC =
   "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// HOME decides where the wallet file and audit log live (read at import).
+const TMP_HOME = mkdtempSync(join(tmpdir(), "kaspa-mcp-network-"));
+process.env.HOME = TMP_HOME;
+const FILE_PW = "network-suite-password-123456";
+process.env.KASPA_WALLET_PASSWORD = FILE_PW; // startup unlock, headless
+process.env.KASPA_ENABLE_SIGNING = "1";
+
 process.env.KASPA_MNEMONIC = KASPA_TEST_MNEMONIC;
 delete process.env.KASPA_NETWORK;
 delete process.env.KASPA_PRIVATE_KEY;
@@ -24,7 +35,15 @@ const {
   setWalletInstance,
   clearWalletInstance,
   KaspaWallet,
+  isWalletConfigured,
 } = await import("./dist/services/wallet.js");
+const { saveEncryptedWallet, getWalletFilePath, walletFileExists } = await import(
+  "./dist/services/wallet-store.js"
+);
+const { tryStartupUnlock, _resetUnlockState } = await import(
+  "./dist/services/wallet-unlock.js"
+);
+const { generateMnemonicHandler } = await import("./dist/tools/wallet-tools.js");
 
 const results = [];
 function check(name, ok, detail = "") {
@@ -142,7 +161,54 @@ function check(name, ok, detail = "") {
   check("explicitly activated wallet survives node report", getWallet() === explicit);
 }
 
+// 9. Mainnet gate on explicit activation.
+{
+  clearWalletInstance();
+  delete process.env.KASPA_NETWORK;
+  const mainnetWallet = KaspaWallet.fromMnemonic(KASPA_TEST_MNEMONIC, "mainnet", 0);
+  let err;
+  try { setWalletInstance(mainnetWallet); } catch (e) { err = e; }
+  process.env.KASPA_NETWORK = "mainnet";
+  let okWithEnv = true;
+  try { setWalletInstance(mainnetWallet); } catch { okWithEnv = false; }
+  check(
+    "setWalletInstance: mainnet refused without KASPA_NETWORK=mainnet, allowed with it",
+    /KASPA_NETWORK=mainnet/.test(err?.message ?? "") && okWithEnv,
+    err ? err.message : "no throw"
+  );
+}
+
+// 10. kaspa_generate_mnemonic: network "mainnet" as a tool argument is
+//     refused before anything is written.
+{
+  clearWalletInstance();
+  delete process.env.KASPA_NETWORK;
+  const res = await generateMnemonicHandler({ wordCount: 24, network: "mainnet" });
+  const text = res.content?.[0]?.text ?? "";
+  const ok = res.isError === true && /KASPA_NETWORK=mainnet/.test(text) && !walletFileExists();
+  check("generate_mnemonic: mainnet argument refused, no file written", ok, text.replace(/\s+/g, " ").slice(0, 80));
+}
+
+// 11. Encrypted wallet file stored as mainnet: decrypts but is NOT
+//     activated without KASPA_NETWORK=mainnet; activates with it.
+{
+  delete process.env.KASPA_MNEMONIC; // otherwise startup unlock is skipped
+  delete process.env.KASPA_NETWORK;
+  clearWalletInstance();
+  saveEncryptedWallet(KASPA_TEST_MNEMONIC, FILE_PW, "mainnet", 0);
+  _resetUnlockState();
+  await tryStartupUnlock();
+  const blocked = existsSync(getWalletFilePath()) && !isWalletConfigured();
+
+  process.env.KASPA_NETWORK = "mainnet";
+  _resetUnlockState();
+  await tryStartupUnlock();
+  const active = isWalletConfigured() && getWallet().getNetworkId() === "mainnet";
+  check("mainnet wallet file: locked out without KASPA_NETWORK=mainnet, unlocks with it", blocked && active, `blocked=${blocked} active=${active}`);
+}
+
 clearWalletInstance();
+try { rmSync(TMP_HOME, { recursive: true, force: true }); } catch { /* */ }
 
 const failed = results.filter((r) => !r.ok);
 if (failed.length) {

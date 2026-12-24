@@ -5,8 +5,8 @@
  *
  * Network selection (see resolveNetwork): an explicit KASPA_NETWORK wins,
  * otherwise the wallet follows the testnet the connected node reports,
- * otherwise it falls back to testnet-10. Mainnet is never auto-followed:
- * it requires KASPA_NETWORK=mainnet.
+ * otherwise it falls back to testnet-10. Mainnet always requires
+ * KASPA_NETWORK=mainnet (see assertMainnetAllowed), whatever the source.
  */
 
 import * as kaspa from "kaspa-wasm";
@@ -146,6 +146,20 @@ let nodeNetwork: NetworkTypeName | null = null;
 export type NetworkSource = "env" | "node" | "default";
 
 /**
+ * Mainnet gate. Every path that can put a wallet on mainnet — env keys, the
+ * encrypted wallet file, kaspa_generate_mnemonic — requires the operator to
+ * have set KASPA_NETWORK=mainnet. Neither a node's report, a stored file,
+ * nor a tool argument is enough on its own.
+ */
+export function assertMainnetAllowed(network: string): void {
+  if (network === "mainnet" && process.env.KASPA_NETWORK !== "mainnet") {
+    throw new Error(
+      "Mainnet wallet use requires an explicit KASPA_NETWORK=mainnet; set it and restart."
+    );
+  }
+}
+
+/**
  * Decide which network wallet operations use:
  *   1. KASPA_NETWORK, if set (throws if unsupported)
  *   2. the network the connected node reported — testnets only; a mainnet
@@ -235,8 +249,12 @@ export function getWallet(): KaspaWallet {
   return walletInstance;
 }
 
-/** Activate a wallet at runtime (e.g. from encrypted file). */
+/**
+ * Activate a wallet at runtime (e.g. from encrypted file). Throws if the
+ * wallet is on mainnet and KASPA_NETWORK=mainnet is not set.
+ */
 export function setWalletInstance(wallet: KaspaWallet): void {
+  assertMainnetAllowed(wallet.getNetworkId());
   walletInstance = wallet;
   walletFollowsNode = false;
 }

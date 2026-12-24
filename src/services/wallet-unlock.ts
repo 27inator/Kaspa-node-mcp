@@ -39,6 +39,7 @@ import { walletFileExists, loadEncryptedWallet } from "./wallet-store.js";
 import {
   isWalletConfigured,
   setWalletInstance,
+  assertMainnetAllowed,
   KaspaWallet,
   type NetworkTypeName,
 } from "./wallet.js";
@@ -141,9 +142,24 @@ export async function tryStartupUnlock(): Promise<void> {
   );
 }
 
+/**
+ * Returns true when the password decrypted the file, i.e. the unlock flow is
+ * finished and no further prompt is needed. That includes the case where the
+ * wallet is on mainnet without KASPA_NETWORK=mainnet: the file decrypts, but
+ * the wallet is NOT activated.
+ */
 async function tryDecrypt(password: string, source: string): Promise<boolean> {
   try {
     const { mnemonic, network, accountIndex } = loadEncryptedWallet(password);
+    try {
+      assertMainnetAllowed(network);
+    } catch (e) {
+      console.error(
+        `[kaspa-mcp] Wallet file is on mainnet and was NOT activated. ` +
+          `${e instanceof Error ? e.message : String(e)}`
+      );
+      return true;
+    }
     const wallet = KaspaWallet.fromMnemonic(
       mnemonic,
       network as NetworkTypeName,
