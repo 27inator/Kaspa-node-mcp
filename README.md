@@ -63,7 +63,7 @@ Tools whose gate is OFF are **not advertised** in `tools/list` — the model can
 | `kaspa_get_block_dag_info` | DAG state |
 | `kaspa_get_block` | Fetch block by hash |
 | `kaspa_get_balance` | Address balance |
-| `kaspa_get_utxos` | UTXO set for up to 100 addresses |
+| `kaspa_get_utxos` | UTXOs for up to 100 addresses. Count and total cover every UTXO; only the largest `limit` (default 100, max 1000) are listed |
 | `kaspa_find_transaction_in_block` | Find/parse a tx in a specific block |
 | `kaspa_search_blocks_for_transaction` | BFS recent blocks for a tx |
 | `kaspa_verify_kpm_anchor` | Verify a KPM anchor payload |
@@ -257,7 +257,7 @@ npm start          # node dist/index.js
 
 ### Test suites
 
-Eleven test files at the repo root. Each spawns its own state and cleans up. Run them all with:
+Twelve test files at the repo root. Each spawns its own state and cleans up. Run them all with:
 
 ```bash
 npm test
@@ -276,6 +276,7 @@ What each covers:
 | `test-http-security.mjs` | HTTP middleware: 401/403/413, body cap, host/origin checks, init round-trip, concurrent-init race fix |
 | `test-validation.mjs` | Zod schemas: address shape/checksum, hash length, payload cap, sompi cap |
 | `test-network-select.mjs` | Wallet network selection: `KASPA_NETWORK` → node-reported network → `testnet-10` fallback; any testnet / devnet / simnet id accepted with the right address prefix; mainnet refused without `KASPA_NETWORK=mainnet` on every path (node report, wallet file, generate argument); testnet-14 accepted; env-pinned and explicitly activated wallets are not swapped |
+| `test-read-tools.mjs` | Read-only plumbing: kaspa-wasm objects unwrapped, large numbers exact, UTXO entries normalised and capped, clean bad-address errors, addresses from another network refused, client rides out a dropped node connection |
 | `test-tx-split.mjs` | `transaction.ts` split: build/sign separation, drift guards, type checks, recipient validation, cap enforcement |
 | `test-wallet-unlock.mjs` | Startup unlock: no-flag → no prompt; env-first ordering; wrong-password resilience |
 | `test-tool-gates.mjs` | `tools/list` advertising matches `KASPA_ENABLE_SIGNING` / `KASPA_ENABLE_WALLET_SETUP` |
@@ -287,10 +288,13 @@ What each covers:
 
 ### Manual live checks (real node, real coins)
 
-Two scripts under `tests/manual/` drive the real server over MCP against a live node. They are not part of `npm test`.
+Three scripts under `tests/manual/` drive the real server over MCP against a live node. They are not part of `npm test`.
 
 ```bash
 npm run build
+
+# Read-only: exercises all 12 query tools. No wallet, no coins, safe on any network.
+node tests/manual/live-read.mjs --endpoint wss://<node>
 
 # Generate a wallet on whatever network the node is on (needs a real terminal;
 # use a scratch HOME so your real ~/.kaspa-mcp/wallet.enc is untouched)
@@ -310,6 +314,13 @@ The other files in `tests/manual/` (`test-wallet.mjs`, `test-smoke.mjs`, `test-t
 ### Vendored `kaspa-wasm`
 
 `vendor/kaspa-wasm` is `kaspa-wasm@1.2.0-toc.2`, built from rusty-kaspa tag `tn10-toc2`; see `vendor/kaspa-wasm/PROVENANCE.md`. It must carry the fee and mass rules of the node you talk to: the older 1.1.0 build computed fees 100x too low for a Toccata node, which rejected every transaction.
+
+### Read-tool behaviour worth knowing
+
+- **Addresses must belong to the node's network.** A node looks addresses up by public key and ignores the prefix, so a `kaspa:` address queried on a testnet node would silently return that key's testnet balance. The server refuses it instead.
+- **Numbers stay exact.** Values above 2^53 (coin supply, block nonce) are returned as decimal strings, never as rounded numbers.
+- **Very large UTXO sets.** `kaspa_get_utxos` lists only the largest entries (totals are still complete). For some addresses a node hangs up instead of answering at all; the tool says so, and the server reconnects by itself within a few seconds.
+- **`kaspa_search_blocks_for_transaction` only reaches back 200 blocks**, about 20 seconds on a 10-blocks-per-second network. For anything older, use `kaspa_find_transaction_in_block` with the block hash.
 
 ### Spending rules worth knowing
 

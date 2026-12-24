@@ -7,9 +7,10 @@
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { KaspaWrpcClient } from "../services/kaspa-client.js";
+import { KaspaWrpcClient, toPlainObject } from "../services/kaspa-client.js";
 import { parseKpmPayload } from "../services/kpm-payload.js";
-import { validateKaspaAddress } from "../services/address-validator.js";
+import { validateKaspaAddress, assertAddressOnNetwork } from "../services/address-validator.js";
+import { getNodeNetwork } from "../services/wallet.js";
 import {
   kaspaAddressLooseSchema,
   hashHexSchema,
@@ -19,15 +20,96 @@ import type {
   GetServerInfoResponse,
   GetBlockDagInfoResponse,
   GetBlockResponse,
-  GetUtxosByAddressesResponse,
   GetBalanceByAddressResponse,
   GetCoinSupplyResponse,
   Block,
   Transaction,
+  UtxoEntry,
 } from "../types.js";
-import { sompiToKas } from "../types.js";
+import { sompiToKas, bigintToJson } from "../types.js";
+
+/**
+ * Bring a UTXO entry into the documented shape
+ * `{ address, outpoint, utxoEntry: { amount, blockDaaScore, isCoinbase, scriptPublicKey } }`.
+ *
+ * kaspa-wasm returns UtxoEntryReference objects whose JSON form nests the
+ * data under `entry` and gives the address as `{ prefix, payload }`.
+ */
+export function normalizeUtxoEntry(raw: unknown): UtxoEntry {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const inner = (r.utxoEntry ?? r.entry ?? r) as Record<string, unknown>;
+  const pick = (key: string) => inner[key] ?? r[key];
+
+  const addr = pick("address");
+  const address =
+    addr && typeof addr === "object"
+      ? `${(addr as { prefix?: string }).prefix}:${(addr as { payload?: string }).payload}`
+      : String(addr ?? "");
+
+  const outpoint = (pick("outpoint") ?? {}) as { transactionId?: string; index?: number };
+  return {
+    address,
+    outpoint: {
+      transactionId: String(outpoint.transactionId ?? ""),
+      index: Number(outpoint.index ?? 0),
+    },
+    utxoEntry: {
+      amount: (pick("amount") ?? 0) as number | string,
+      blockDaaScore: (pick("blockDaaScore") ?? 0) as number | string,
+      isCoinbase: pick("isCoinbase") === true,
+      scriptPublicKey: pick("scriptPublicKey"),
+    },
+  };
+}
+
+export const UTXO_DEFAULT_LIMIT = 100;
+export const UTXO_MAX_LIMIT = 1000;
+
+/** Amount of a raw entry: a kaspa-wasm getter (bigint) or an already-plain value. */
+function rawUtxoAmount(raw: unknown): bigint {
+  const direct = (raw as { amount?: unknown } | null)?.amount;
+  if (typeof direct === "bigint") return direct;
+  return BigInt(normalizeUtxoEntry(toPlainObject(raw)).utxoEntry.amount);
+}
+
+/**
+ * Summarise a raw getUtxosByAddresses result without converting every entry.
+ *
+ * An address can own hundreds of thousands of UTXOs (seen live: 286,412 on
+ * one testnet address), which as JSON is over 100 MB. The total and count
+ * always cover every entry; only the `limit` largest are returned in full.
+ */
+export function summarizeUtxos(rawEntries: unknown[], limit: number = UTXO_DEFAULT_LIMIT) {
+  const withAmounts = rawEntries.map((raw) => ({ raw, amount: rawUtxoAmount(raw) }));
+  const total = withAmounts.reduce((sum, e) => sum + e.amount, 0n);
+  withAmounts.sort((a, b) => (a.amount < b.amount ? 1 : a.amount > b.amount ? -1 : 0));
+  const entries = withAmounts
+    .slice(0, limit)
+    .map((e) => normalizeUtxoEntry(toPlainObject(e.raw)));
+  return {
+    totalUtxos: rawEntries.length,
+    totalBalance: bigintToJson(total),
+    totalBalanceKas: sompiToKas(total),
+    returned: entries.length,
+    truncated: entries.length < rawEntries.length,
+    entries,
+  };
+}
 
 export function registerTools(server: McpServer, client: KaspaWrpcClient): void {
+
+  /**
+   * Checksum first (no network needed), then make sure every address is on
+   * the node's network. connect() is idempotent and is what makes the
+   * node's network known.
+   */
+  async function checkAddresses(addresses: string[]): Promise<void> {
+    for (const a of addresses) validateKaspaAddress(a);
+    await client.connect();
+    const net = getNodeNetwork();
+    if (!net) return; // node did not report a recognised network
+    for (const a of addresses) assertAddressOnNetwork(a, net);
+  }
 
   // ── Node Health ────────────────────────────────────────────────────
 
@@ -179,14 +261,14 @@ Returns:
       description: `Get the balance of a Kaspa address in both sompi and KAS. Requires UTXO index to be enabled on the node.
 
 Args:
-  - address: Kaspa address (e.g. "kaspatest:qq..." for testnet, "kaspa:qq..." for mainnet)
+  - address: Kaspa address on the node's network (e.g. "kaspatest:qq..." for testnet, "kaspa:qq..." for mainnet). An address from another network is rejected.
 
 Returns:
   - balance: balance in sompi (1 KAS = 100,000,000 sompi)
   - balanceKas: balance formatted in KAS`,
       inputSchema: {
         address: kaspaAddressLooseSchema.describe(
-          "Kaspa address (kaspa: or kaspatest: prefix). Checksum is verified server-side."
+          "Kaspa address on the node's network. Checksum and network prefix are verified server-side."
         ),
       },
       annotations: {
@@ -197,9 +279,10 @@ Returns:
       },
     },
     async ({ address }) => {
-      // Checksum check before we forward the value to the node — gives the
-      // model a clean validation error instead of an opaque RPC failure.
-      validateKaspaAddress(address);
+      // Checksum + network check before we forward the value to the node —
+      // gives the model a clean validation error instead of an opaque RPC
+      // failure or another network's balance.
+      await checkAddresses([address]);
 
       // Some node versions return empty for getBalanceByAddress,
       // so we fall back to summing UTXOs
@@ -225,14 +308,11 @@ Returns:
       }
 
       // Fallback: sum UTXOs
-      const utxoData = (await client.request("getUtxosByAddresses", {
+      const utxoData = (await client.requestRaw("getUtxosByAddresses", {
         addresses: [address],
-      })) as unknown as GetUtxosByAddressesResponse;
+      })) as { entries?: unknown[] };
 
-      const totalSompi = (utxoData.entries ?? []).reduce(
-        (sum, entry) => sum + entry.utxoEntry.amount,
-        0
-      );
+      const totalSompi = summarizeUtxos(utxoData.entries ?? [], 0).totalBalance;
 
       return {
         content: [{
@@ -256,10 +336,14 @@ Returns:
       description: `Get the unspent transaction outputs (UTXOs) for one or more Kaspa addresses. Use this to check UTXO fragmentation, verify wallet state, or find specific transaction references.
 
 Args:
-  - addresses: array of Kaspa addresses to query
+  - addresses: array of Kaspa addresses on the node's network (addresses from another network are rejected)
+
+  - limit: how many UTXOs to return in full, largest first (default 100, max 1000)
 
 Returns:
-  Array of UTXO entries, each containing:
+  - totalUtxos / totalBalance / totalBalanceKas: count and exact sum over EVERY UTXO
+  - returned / truncated: how many entries are listed, and whether more exist
+  - entries: the largest UTXOs, each containing:
   - address: the owning address
   - outpoint.transactionId: the transaction that created this UTXO
   - outpoint.index: output index within that transaction
@@ -271,6 +355,8 @@ Returns:
           .min(1, "at least one address required")
           .max(100, "maximum 100 addresses per query")
           .describe("Array of Kaspa addresses"),
+        limit: z.number().int().min(1).max(UTXO_MAX_LIMIT).default(UTXO_DEFAULT_LIMIT)
+          .describe(`How many UTXOs to return in full, largest first (default ${UTXO_DEFAULT_LIMIT}, max ${UTXO_MAX_LIMIT}). Totals always cover every UTXO.`),
       },
       annotations: {
         readOnlyHint: true,
@@ -279,29 +365,34 @@ Returns:
         openWorldHint: true,
       },
     },
-    async ({ addresses }) => {
+    async ({ addresses, limit }) => {
       // Validate every address upfront so a single bad checksum produces a
       // single clean error, not a partial RPC response.
-      for (const a of addresses) validateKaspaAddress(a);
+      await checkAddresses(addresses);
 
-      const data = (await client.request("getUtxosByAddresses", {
-        addresses,
-      })) as unknown as GetUtxosByAddressesResponse;
-
-      const totalSompi = (data.entries ?? []).reduce(
-        (sum, entry) => sum + entry.utxoEntry.amount,
-        0
-      );
+      let data: { entries?: unknown[] };
+      try {
+        data = (await client.requestRaw("getUtxosByAddresses", {
+          addresses,
+        })) as { entries?: unknown[] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/WebSocket disconnected|timed out/i.test(msg)) {
+          // Seen live: a node hangs up instead of answering for an address
+          // with an extremely large UTXO set.
+          throw new Error(
+            `the node could not deliver the UTXO list (${msg}). The address set probably ` +
+              `holds too many UTXOs for one response. kaspa_get_balance still works for the total; ` +
+              `query fewer addresses at a time if you passed several.`
+          );
+        }
+        throw err;
+      }
 
       return {
         content: [{
           type: "text" as const,
-          text: JSON.stringify({
-            totalUtxos: data.entries?.length ?? 0,
-            totalBalance: totalSompi,
-            totalBalanceKas: sompiToKas(totalSompi),
-            entries: data.entries ?? [],
-          }, null, 2),
+          text: JSON.stringify(summarizeUtxos(data.entries ?? [], limit), null, 2),
         }],
       };
     }
@@ -653,7 +744,7 @@ Returns:
       description: `Get the current circulating and maximum coin supply of Kaspa.
 
 Returns:
-  - circulatingSompi: current circulating supply in sompi
+  - circulatingSompi: current circulating supply in sompi (a decimal string when it exceeds 2^53, so it is exact)
   - circulatingKas: formatted in KAS
   - maxSompi: maximum supply in sompi
   - maxKas: formatted in KAS`,

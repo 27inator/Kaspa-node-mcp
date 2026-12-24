@@ -182,6 +182,11 @@ export function resolveNetwork(): { network: NetworkTypeName; source: NetworkSou
   return { network: FALLBACK_NETWORK, source: "default" };
 }
 
+/** The network the connected node reported, or null if it has not answered yet. */
+export function getNodeNetwork(): NetworkTypeName | null {
+  return nodeNetwork;
+}
+
 /**
  * Record the network id the connected node reported. Ignored for networks
  * this server does not support. If an env-key wallet was already built on a

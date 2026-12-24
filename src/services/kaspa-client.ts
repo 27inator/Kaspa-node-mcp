@@ -10,8 +10,23 @@
  */
 
 import * as kaspa from "kaspa-wasm";
+import { bigintToJson } from "../types.js";
 
 const { RpcClient, Encoding } = kaspa;
+
+// When the node drops the socket, kaspa-wasm reconnects by itself within a
+// few seconds (measured: ~4s). Until then every call fails with "WebSocket
+// is not connected". Such a request never left this process, so it is safe
+// to wait and send it again. A drop in the middle of a request ("WebSocket
+// disconnected") is NOT retried: repeating the request that made the node
+// hang up would only repeat the hang-up.
+const RECONNECT_WAIT_MS = 8_000;
+const RECONNECT_POLL_MS = 500;
+
+function isSocketDown(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /WebSocket is not connected/i.test(msg);
+}
 
 export interface KaspaClientConfig {
   /** wRPC Borsh WebSocket URL, e.g. ws://127.0.0.1:17210 */
@@ -28,11 +43,16 @@ export interface KaspaClientConfig {
 
 /**
  * Recursively convert WASM response objects to plain JSON-serializable objects.
- * Converts bigint values to numbers for JSON.stringify compatibility.
+ *
+ * - kaspa-wasm class instances (e.g. UtxoEntryReference) expose their data
+ *   only through getters and toJSON(); their sole own property is an
+ *   internal pointer. They are unwrapped via toJSON() first.
+ * - bigint becomes a number when it fits exactly, otherwise a decimal
+ *   string (see bigintToJson) — never a rounded number.
  */
-function toPlainObject(value: unknown): unknown {
+export function toPlainObject(value: unknown): unknown {
   if (typeof value === "bigint") {
-    return Number(value);
+    return bigintToJson(value);
   }
   if (value === null || value === undefined) {
     return value;
@@ -41,6 +61,11 @@ function toPlainObject(value: unknown): unknown {
     return value.map(toPlainObject);
   }
   if (typeof value === "object") {
+    const maybeJson = (value as { toJSON?: () => unknown }).toJSON;
+    if (typeof maybeJson === "function") {
+      const unwrapped = maybeJson.call(value);
+      if (unwrapped !== value) return toPlainObject(unwrapped);
+    }
     const result: Record<string, unknown> = {};
     for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
       result[key] = toPlainObject(val);
@@ -141,10 +166,20 @@ export class KaspaWrpcClient {
   }
 
   /**
-   * Send an RPC request and wait for the response.
+   * Send an RPC request and wait for the response, converted to plain JSON.
    * Maps method names to kaspa-wasm RpcClient methods.
    */
   async request(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    return toPlainObject(await this.requestRaw(method, params)) as Record<string, unknown>;
+  }
+
+  /**
+   * Same as request() but returns the kaspa-wasm result untouched. Use it
+   * when a response can hold a very large list (an address may own
+   * hundreds of thousands of UTXOs) and only part of it should be
+   * converted and returned.
+   */
+  async requestRaw(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
     if (!this.connected) {
       await this.connect();
     }
@@ -156,14 +191,30 @@ export class KaspaWrpcClient {
 
     const hasParams = Object.keys(params).length > 0;
 
+    const waitUntil = Date.now() + RECONNECT_WAIT_MS;
+    for (;;) {
+      try {
+        return await this.callOnce(fn, method, hasParams ? params : undefined);
+      } catch (err) {
+        if (!isSocketDown(err) || Date.now() >= waitUntil) throw err;
+        await new Promise((resolve) => setTimeout(resolve, RECONNECT_POLL_MS));
+      }
+    }
+  }
+
+  private async callOnce(
+    fn: (...args: unknown[]) => Promise<unknown>,
+    method: string,
+    params: Record<string, unknown> | undefined,
+  ): Promise<unknown> {
     // Track the timeout timer explicitly so we can clear it on a fast
     // successful RPC; otherwise it lingers up to requestTimeoutMs after
     // each call and pins the event loop, delaying process exit. Same
     // pattern as connect() uses; this is the per-request counterpart.
     let timer: NodeJS.Timeout | undefined;
     try {
-      const result = await Promise.race([
-        fn.call(this.rpc, hasParams ? params : undefined),
+      return await Promise.race([
+        fn.call(this.rpc, params),
         new Promise<never>((_, reject) => {
           timer = setTimeout(
             () => reject(new Error(`Request ${method} timed out after ${this.config.requestTimeoutMs}ms`)),
@@ -171,7 +222,6 @@ export class KaspaWrpcClient {
           );
         }),
       ]);
-      return toPlainObject(result) as Record<string, unknown>;
     } finally {
       if (timer) clearTimeout(timer);
     }

@@ -24,6 +24,14 @@ export function validateKaspaAddress(
   addr: string,
   expectedPrefix?: KaspaAddressPrefix
 ): kaspa.Address {
+  // Address.validate() returns false on a bad address. The constructor
+  // instead panics inside wasm, which surfaces as an opaque "unreachable"
+  // error — so check first and only construct a known-good value.
+  if (typeof addr !== "string" || !Address.validate(addr)) {
+    throw new Error(
+      "invalid Kaspa address: bad checksum or malformed address"
+    );
+  }
   let parsed: kaspa.Address;
   try {
     parsed = new Address(addr);
@@ -60,4 +68,20 @@ export function prefixForNetworkId(networkId: string): KaspaAddressPrefix {
   if (networkId === "devnet") return "kaspadev";
   if (networkId === "simnet") return "kaspasim";
   return "kaspatest";
+}
+
+/**
+ * Refuse an address that belongs to a different network than `networkId`.
+ * A node looks addresses up by public key and ignores the prefix, so
+ * without this a mainnet (or devnet) address queried on a testnet node
+ * silently returns that key's testnet balance.
+ */
+export function assertAddressOnNetwork(addr: string, networkId: string): void {
+  const want = prefixForNetworkId(networkId);
+  const got = addr.slice(0, Math.max(0, addr.indexOf(":")));
+  if (got !== want) {
+    throw new Error(
+      `address has prefix "${got}:" but the node is on ${networkId}, which uses "${want}:"`
+    );
+  }
 }
