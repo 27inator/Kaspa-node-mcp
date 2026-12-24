@@ -1,38 +1,47 @@
 # Project State — kaspa-node-mcp
 
-**Last Updated:** 2026-12-24 · **Verified Against Base Commit:** `15436e8`
-**Branch & Working-Tree State:** `hardening` (ahead of `main` and of `origin/hardening`; not pushed) · clean once this file is committed
-**Current Phase:** Maintenance (hardening pass Phases 0–5 complete per `README.md`; not yet merged to `main`)
+**Last Updated:** 2026-12-24 · **Verified Against Base Commit:** `4e328c6`
+**Branch & Working-Tree State:** `hardening` · clean once this file is committed
+**Current Phase:** Maintenance (hardening pass complete per `README.md`; not yet merged to `main`)
 **Two-Axis Profile:** Band 4 × `Moderate` · **Archetype:** local CLI/SDK-style MCP server
 
 ## 1. Objectives & Authoritative Pointers
-- **Goal:** Keep the hardened server correct and safe while further work lands; next objective not yet set by the owner.
-- **Durable docs:** `README.md` (security model, env reference) · `AGENTS.md` (commands, invariants, authority rules)
+- **Goal (met 2026-12-24):** generate a wallet on whatever Kaspa network the server is connected to, and sign and send against a live node, local or public.
+- **Durable docs:** `README.md` (security model, env reference, live checks) · `AGENTS.md` (commands, invariants, authority rules) · `vendor/kaspa-wasm/PROVENANCE.md`
 
 ## 2. Live Implementation & Verification Status
-- **Completed & verified:** network selection is `KASPA_NETWORK` → node-reported testnet → `testnet-10`, with `testnet-14` added; mainnet is refused on every path (node report, encrypted wallet file, `kaspa_generate_mnemonic` argument) unless `KASPA_NETWORK=mainnet`. `npm test` (build + 11 suites) passed in 13.0s on Node v22.15.0, 2026-12-24, at `15436e8`. All suites use a dead endpoint or the mock transaction service.
-- **Verified live (read-only, no keys, 2026-12-24):** node-network detection via the post-connect `getServerInfo` hook. A public testnet-10 node moved resolution from `default` to `node`; a public mainnet node made `resolveNetwork()` throw the `KASPA_NETWORK=mainnet` error. One-off manual check, not part of `npm test`.
-- **Unverified:** signing, sending, and every other behaviour against a live node; the `tests/manual/` scripts; `test-wallet-store.mjs` (not in the runner, not executed).
+- **Automated:** `npm test` (build + 11 suites) passes on Node v22.15.0, 2026-12-24, at `4e328c6`. Suites use a dead endpoint or the mock transaction service.
+- **Verified live through the real server over MCP, 2026-12-24** (`tests/manual/live-generate.mjs`, `tests/manual/live-send.mjs`):
+  - **Local node** (kaspad 1.2.1-toc.3, private devnet, `ws://`): wallet generated on devnet with a `kaspadev:` address, file unlocked after restart, funded, then signed and sent from the generated wallet; recipient balance arrived. Also sent from an env-mnemonic wallet.
+  - **Public node** (testnet-10, `wss://`, server 2.1.0): wallet generated on testnet-10; a funded env-mnemonic wallet signed and sent twice; recipient balances arrived.
+  - **`wss://node.kaspaseal.dev`** (testnet-10, server 2.3.0): wallet generated on testnet-10 and unlocked after restart; funded from the kaspaseal faucet; two sends signed from the generated wallet file, both received.
+  - **Public mainnet node:** generation refused without `KASPA_NETWORK=mainnet` (no file written); with it, a `kaspa:` wallet was generated and unlocked. Nothing was sent on mainnet; the scratch wallet was deleted unfunded.
+  - Approval in every send came by MCP elicitation; the consumed confirm token was rejected on replay.
+- **Unverified:** sending on mainnet (deliberately never attempted); the `/dev/tty` typed-approval fallback against a live node; multi-transaction (chained) sends; simnet and testnets other than testnet-10 against a live node; the HTTP transport against a live node; `test-wallet-store.mjs` (not in the runner).
 - **In progress:** nothing.
 
 ## 3. Active Decisions, Failed Hypotheses & Workarounds
-- **ADRs / blocking spikes:** none recorded.
-- **Failed hypotheses:** none recorded.
+- **Decisions (owner, 2026-12-24):** network selection is `KASPA_NETWORK` → node-reported network → `testnet-10`; mainnet always requires `KASPA_NETWORK=mainnet` on every activation path.
+- **Failed hypotheses / negative memory:**
+  - `kaspa-wasm` 1.1.0 cannot send to a Toccata node: fees come out 100x under the node's minimum (2036 vs 203600 sompi) and the transaction is rejected as non-standard.
+  - Spending fresh mining rewards fails with "immature UTXO"; coin selection must skip them.
+  - The public kaspanet TN10 faucet blocks automated clients (HTTP 403). The kaspaseal faucet (`faucet.kaspaseal.dev`) works headlessly.
 - **Temporary workarounds:** none.
 
 ## 4. Known Limitations, Active Risks & Live Open Questions
 - **Known limitations / deferred debt:**
-  - No CI and no linter; local `npm test` is the only gate.
+  - No CI and no linter; local `npm test` is the only gate, and the live checks are manual.
   - `npm test` appends to the real `~/.kaspa-mcp/audit.log` because some suites do not override `HOME`.
   - `test-wallet-store.mjs` is at the repo root but absent from `run-tests.mjs`, and it uses the real home directory.
-  - `README.md` names legacy test files (`test-full-workflow.mjs`, `test-v110.mjs`, `test-kasdk.mjs`, root `test-wallet.mjs`) that are no longer in the tree; the survivors live in `tests/manual/`.
   - `test-audit-rate-limit.mjs` passes but prints `audit serialize failed for rate_limited: Do not know how to serialize a BigInt`; not yet determined whether that is an intended test case.
+  - The coinbase maturity threshold is a fixed 1000 DAA, conservative on networks slower than 10 blocks per second.
+  - `kaspa_generate_mnemonic` needs a controlling terminal; clients that launch the server without one cannot generate wallets.
 - **Active risks:**
-  - Provenance of `vendor/kaspa-wasm` (which rusty-kaspa branch it was built from) is not recorded, so TN10 consensus compatibility is unverified.
-  - Band 4 code has had no independent review recorded in this repository.
+  - The vendored wasm is a Toccata build; behaviour against a pre-Toccata node is unverified (both public nodes tested were 2.1.0).
+  - The Band 4 changes made on 2026-12-24 have had no independent review.
 - **Live open questions for the owner:**
   - Merge `hardening` to `main` now, or after an independent review?
 
 ## 5. Next Recommended Action
-1. Owner picks the next objective and answers the two open questions above.
-2. Before code edits: state mode, band, and authorised scope per `AGENTS.md`; re-run `npm test` if source files have changed since `15436e8`.
+1. Restart the running MCP server so it loads the new build.
+2. Independent review of the Band 4 changes (`src/services/wallet.ts`, `wallet-unlock.ts`, `transaction.ts`, `vendor/kaspa-wasm/`) before merging to `main`.

@@ -3,14 +3,14 @@
 ## Project Purpose, Scope & Stack
 - **Applies to:** Repository root.
 - **Purpose & scope:** MCP server that lets AI agents query a rusty-kaspa node over wRPC Borsh, manage a BIP39/BIP44 wallet, and broadcast transactions only after a human approves. Non-goals: custody for third parties, remote (non-loopback) exposure, defending against a compromised local host or a malicious upstream node.
-- **Technology stack:** TypeScript (strict, ES2022, Node16 modules), Node.js 22, `@modelcontextprotocol/sdk`, Express 5, zod, vendored `kaspa-wasm` (`vendor/kaspa-wasm`, version string 1.1.0).
+- **Technology stack:** TypeScript (strict, ES2022, Node16 modules), Node.js 22, `@modelcontextprotocol/sdk`, Express 5, zod, vendored `kaspa-wasm` 1.2.0-toc.2 (`vendor/kaspa-wasm`, see its `PROVENANCE.md`).
 - **Risk & complexity profile:** Band 4 (holds keys, moves funds) × `Moderate` · **Archetype:** CLI/SDK-style local server (stdio by default, optional loopback HTTP).
 
 ## Architecture, Repository Structure & Local Documentation
 - **Entry point:** `src/index.ts` — reads capability gates, builds the transport (stdio or hardened HTTP), creates one `McpServer` per HTTP request around a shared upstream client.
 - **Tools:** `src/tools/kaspa-tools.ts` (read-only queries, always registered) · `src/tools/wallet-tools.ts` (wallet setup and two-step send, registered only when gated on).
 - **Services (`src/services/`):** `kaspa-client.ts` (wRPC) · `transaction.ts` (build preview / sign and submit) · `confirmations.ts` + `approval.ts` + `tty.ts` (pending map, human approval) · `wallet.ts`, `wallet-store.ts`, `wallet-unlock.ts` (keys, encrypted file, startup unlock) · `policy.ts`, `rate-limit.ts`, `security.ts` (caps, gates, HTTP checks) · `audit.ts` (JSONL log with redaction) · `kpm-payload.ts` (KPM anchor parsing).
-- **Tests:** eleven automated suites at the repo root (`test-*.mjs`), ordered and run by `run-tests.mjs`. `tests/manual/` holds legacy smoke tests that need a live node and are not part of the supported suite. `test-wallet-store.mjs` sits at the root but is not in the runner.
+- **Tests:** eleven automated suites at the repo root (`test-*.mjs`), ordered and run by `run-tests.mjs`. `tests/manual/live-generate.mjs` and `tests/manual/live-send.mjs` are the live-node checks (real coins; not in `npm test`; `live-send.mjs` refuses mainnet). The other `tests/manual/` files are pre-hardening history. `test-wallet-store.mjs` sits at the root but is not in the runner.
 - **Docs (read on demand):** `README.md` (security model, threat table, env reference, audit events — the source of truth for behaviour) · `docs/PROJECT-STATE.md` (sole live status owner).
 
 ## Build, Test, Lint & Verification Procedures
@@ -37,8 +37,9 @@ Run from the repository root.
 - **Gotchas:**
   - Kaspa wRPC is Borsh over WebSocket, not JSON over HTTP. Do not `curl` a wRPC endpoint.
   - Some suites do not override `HOME`, so `npm test` appends to the real `~/.kaspa-mcp/audit.log` (observed 2026-12-24: file grew during a run). `test-wallet-store.mjs` also uses the real home directory.
-  - Wallet network is resolved in one place, `resolveNetwork()` in `src/services/wallet.ts`: `KASPA_NETWORK` → testnet reported by the connected node → `testnet-10`. Every path that can put a wallet on mainnet (node report, encrypted file, `kaspa_generate_mnemonic` argument) goes through `assertMainnetAllowed()` and fails unless `KASPA_NETWORK=mainnet`. Keep that fail-closed and route any new activation path through it. Add networks only via `SUPPORTED_NETWORKS` there.
-  - The vendored `kaspa-wasm` must match the consensus rules of the target network; its build provenance is not recorded in this repo.
+  - Wallet network is resolved in one place, `resolveNetwork()` in `src/services/wallet.ts`: `KASPA_NETWORK` → network reported by the connected node → `testnet-10`. Valid ids: `mainnet`, `testnet-<n>`, `devnet`, `simnet`; address prefixes come from `src/services/address-validator.ts`. Every path that can put a wallet on mainnet (node report, encrypted file, `kaspa_generate_mnemonic` argument) goes through `assertMainnetAllowed()` and fails unless `KASPA_NETWORK=mainnet`. Keep that fail-closed and route any new activation path through it.
+  - The vendored `kaspa-wasm` must match the fee and mass rules of the target node. A build older than the node (1.1.0 against Toccata) produced fees 100x too low and every send was rejected. Update it only by copying a new build and editing `vendor/kaspa-wasm/PROVENANCE.md` in the same commit, then re-run the live checks.
+  - Coin selection in `src/services/transaction.ts` skips coinbase outputs younger than 1000 DAA; a node rejects a transaction that spends one earlier.
 
 ## Security & Authorization Requirements *(Enforced Technically Outside Markdown)*
 - **Sensitive paths — owner approval and an independent review before merge:** `src/services/transaction.ts`, `confirmations.ts`, `approval.ts`, `tty.ts`, `wallet*.ts`, `policy.ts`, `security.ts`, `rate-limit.ts`, `audit.ts`, `src/tools/wallet-tools.ts`, the HTTP middleware in `src/index.ts`, `vendor/kaspa-wasm/`, `package.json` / `package-lock.json`, `run-tests.mjs`, and this file.
