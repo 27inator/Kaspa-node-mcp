@@ -25,6 +25,8 @@ import {
   setWalletInstance,
   KaspaWallet,
   type NetworkTypeName,
+  SUPPORTED_NETWORKS,
+  resolveNetwork,
 } from "../services/wallet.js";
 import { sendKaspa, buildPreview, signAndSubmit } from "../services/transaction.js";
 import { createPending, consumePending } from "../services/confirmations.js";
@@ -158,7 +160,7 @@ export async function generateMnemonicHandler(args: {
   network?: NetworkTypeName;
 }): Promise<ToolTextResult> {
   const words = args.wordCount ?? 24;
-  const net = (args.network ?? "testnet-12") as NetworkTypeName;
+  const net: NetworkTypeName = args.network ?? resolveNetwork().network;
 
   // 1. Refuse without TTY.
   if (!tty.isTtyAvailable()) {
@@ -988,7 +990,7 @@ Encryption password comes from KASPA_WALLET_PASSWORD env (when set) or a /dev/tt
 
 Args:
   - wordCount: 12 or 24 words (default: 24)
-  - network: network for address derivation (default: testnet-12)
+  - network: network for address derivation (default: KASPA_NETWORK, else the connected node's network, else testnet-10)
 
 Returns:
   - status: "saved" or "saved-but-not-displayed"
@@ -1002,9 +1004,11 @@ Returns:
           .optional()
           .describe("Number of words: 12 or 24 (default: 24)"),
         network: z
-          .enum(["mainnet", "testnet-10", "testnet-11", "testnet-12"])
+          .enum(SUPPORTED_NETWORKS)
           .optional()
-          .describe("Network for address derivation (default: testnet-12)"),
+          .describe(
+            "Network for address derivation (default: KASPA_NETWORK, else the connected node's network, else testnet-10)"
+          ),
       },
       annotations: {
         readOnlyHint: false,

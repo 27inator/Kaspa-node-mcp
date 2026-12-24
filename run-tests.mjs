@@ -16,6 +16,7 @@ import { spawnSync } from "node:child_process";
 const SUITES = [
   "test-http-security.mjs",
   "test-validation.mjs",
+  "test-network-select.mjs",
   "test-tx-split.mjs",
   "test-wallet-unlock.mjs",
   "test-tool-gates.mjs",

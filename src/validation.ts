@@ -12,14 +12,11 @@
 
 import { z } from "zod";
 import { policy } from "./services/policy.js";
+import type { NetworkTypeName } from "./services/wallet.js";
 
 // ── Address ────────────────────────────────────────────────────────────
 
-export type SupportedNetwork =
-  | "mainnet"
-  | "testnet-10"
-  | "testnet-11"
-  | "testnet-12";
+export type SupportedNetwork = NetworkTypeName;
 
 // Kaspa CashAddr data alphabet (literal, not a range, to avoid drift from the
 // canonical "qpzry9x8gf2tvdw0s3jn54khce6mua7l" set). Case-insensitive.

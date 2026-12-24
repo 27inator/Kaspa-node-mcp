@@ -5,7 +5,8 @@
  * Read-only blockchain queries plus wallet/signing tools gated behind
  * explicit operator opt-in. See README for the full security model.
  *
- * Network-agnostic: mainnet, testnet-10, testnet-11, testnet-12.
+ * Network-agnostic: mainnet and testnet-10 are the primary targets;
+ * testnet-11, testnet-12 and testnet-14 are also accepted.
  *
  * Wallet activation (in order of preference):
  *   1. Encrypted file at ~/.kaspa-mcp/wallet.enc, unlocked at startup via
@@ -41,7 +42,8 @@
  *
  * Other env:
  *   KASPA_ENDPOINT       - wRPC Borsh WebSocket URL (default ws://127.0.0.1:17210)
- *   KASPA_NETWORK        - Network ID (optional, auto-detected)
+ *   KASPA_NETWORK        - Network ID. Optional: if unset, the wallet follows the
+ *                          network the node reports, else testnet-10.
  *   KASPA_ACCOUNT_INDEX  - BIP44 account index (default 0)
  *   PORT                 - HTTP port when KASPA_ENABLE_HTTP=1 (default 3000)
  *
@@ -78,7 +80,7 @@ import { KaspaWrpcClient } from "./services/kaspa-client.js";
 import { registerTools } from "./tools/kaspa-tools.js";
 import { registerWalletTools } from "./tools/wallet-tools.js";
 import { walletFileExists } from "./services/wallet-store.js";
-import { isWalletConfigured } from "./services/wallet.js";
+import { isWalletConfigured, noteNodeNetwork } from "./services/wallet.js";
 import { tryStartupUnlock } from "./services/wallet-unlock.js";
 
 const KASPA_ENDPOINT = process.env.KASPA_ENDPOINT ?? "ws://127.0.0.1:17210";
@@ -90,6 +92,7 @@ const KASPA_NETWORK = process.env.KASPA_NETWORK;
 const client = new KaspaWrpcClient({
   endpoint: KASPA_ENDPOINT,
   ...(KASPA_NETWORK ? { networkId: KASPA_NETWORK } : {}),
+  onNetworkDetected: noteNodeNetwork,
   connectTimeoutMs: 10000,
   requestTimeoutMs: 30000,
 });

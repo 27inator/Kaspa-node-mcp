@@ -6,7 +6,7 @@
  * No JSON wRPC endpoint (--rpclisten-json) is needed.
  *
  * Network-agnostic: works with mainnet, testnet-10, testnet-11,
- * testnet-12, devnet — just point it at the right endpoint.
+ * testnet-12, testnet-14, devnet — just point it at the right endpoint.
  */
 
 import * as kaspa from "kaspa-wasm";
@@ -18,6 +18,8 @@ export interface KaspaClientConfig {
   endpoint: string;
   /** Optional network ID (e.g. "mainnet", "testnet-10", "testnet-12"). Auto-detected if omitted. */
   networkId?: string;
+  /** Called after each successful connect with the network id the node reports. */
+  onNetworkDetected?: (networkId: string) => void;
   /** Connection timeout in ms (default: 10000) */
   connectTimeoutMs?: number;
   /** Per-request timeout in ms (default: 30000) */
@@ -97,6 +99,7 @@ export class KaspaWrpcClient {
         ]);
         this.connected = true;
         console.error(`[kaspa-mcp] Connected to ${this.config.endpoint} (Borsh)`);
+        await this.reportNetwork();
       } finally {
         if (timer) clearTimeout(timer);
         // Clear regardless of outcome so a failed connect doesn't permanently
@@ -105,6 +108,23 @@ export class KaspaWrpcClient {
       }
     })();
     return this.connectPromise;
+  }
+
+  /** Best-effort: a node that cannot answer leaves network selection unchanged. */
+  private async reportNetwork(): Promise<void> {
+    if (!this.config.onNetworkDetected) return;
+    try {
+      const info = await this.request("getServerInfo");
+      if (typeof info.networkId === "string") {
+        this.config.onNetworkDetected(info.networkId);
+      }
+    } catch (err) {
+      console.error(
+        `[kaspa-mcp] Could not read network id from node: ${
+          err instanceof Error ? err.message : String(err)
+        }`
+      );
+    }
   }
 
   async disconnect(): Promise<void> {

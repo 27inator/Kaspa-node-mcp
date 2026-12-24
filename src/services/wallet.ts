@@ -2,18 +2,36 @@
  * Wallet module for key management and address derivation.
  *
  * Supports BIP39 mnemonic and raw private key input.
- * Adds testnet-12 (TN12) as a valid network alongside mainnet/testnet-10/testnet-11.
+ *
+ * Network selection (see resolveNetwork): an explicit KASPA_NETWORK wins,
+ * otherwise the wallet follows the network the connected node reports,
+ * otherwise it falls back to testnet-10.
  */
 
 import * as kaspa from "kaspa-wasm";
 
 const { PrivateKey, NetworkType, Mnemonic, XPrv } = kaspa;
 
-export type NetworkTypeName =
-  | "mainnet"
-  | "testnet-10"
-  | "testnet-11"
-  | "testnet-12";
+/**
+ * Primary networks first (mainnet, testnet-10). testnet-12 and testnet-14
+ * are opt-in: set KASPA_NETWORK or point at a node on that network.
+ */
+export const SUPPORTED_NETWORKS = [
+  "mainnet",
+  "testnet-10",
+  "testnet-11",
+  "testnet-12",
+  "testnet-14",
+] as const;
+
+export type NetworkTypeName = (typeof SUPPORTED_NETWORKS)[number];
+
+/** Used only when KASPA_NETWORK is unset and no node has reported its network. */
+export const FALLBACK_NETWORK: NetworkTypeName = "testnet-10";
+
+export function isSupportedNetwork(value: string): value is NetworkTypeName {
+  return (SUPPORTED_NETWORKS as readonly string[]).includes(value);
+}
 
 function getNetworkType(network: NetworkTypeName): kaspa.NetworkType {
   switch (network) {
@@ -22,6 +40,7 @@ function getNetworkType(network: NetworkTypeName): kaspa.NetworkType {
     case "testnet-10":
     case "testnet-11":
     case "testnet-12":
+    case "testnet-14":
       return NetworkType.Testnet;
     default:
       throw new Error(`Unsupported network: ${network}`);
@@ -70,7 +89,7 @@ export class KaspaWallet {
 
   static fromPrivateKey(
     privateKeyHex: string,
-    network: NetworkTypeName = "testnet-12"
+    network: NetworkTypeName = FALLBACK_NETWORK
   ): KaspaWallet {
     if (!privateKeyHex) throw new Error("Private key is required");
     const privateKey = new PrivateKey(privateKeyHex);
@@ -79,7 +98,7 @@ export class KaspaWallet {
 
   static fromMnemonic(
     phrase: string,
-    network: NetworkTypeName = "testnet-12",
+    network: NetworkTypeName = FALLBACK_NETWORK,
     accountIndex = 0
   ): KaspaWallet {
     if (!phrase) throw new Error("Mnemonic phrase is required");
@@ -118,13 +137,61 @@ export class KaspaWallet {
 // ── Singleton ──────────────────────────────────────────────────────────
 
 let walletInstance: KaspaWallet | null = null;
+// True when getWallet() built the instance without an explicit KASPA_NETWORK,
+// so it should be rebuilt if the node later reports a different network.
+let walletFollowsNode = false;
+let nodeNetwork: NetworkTypeName | null = null;
 
-const VALID_NETWORKS: NetworkTypeName[] = [
-  "mainnet",
-  "testnet-10",
-  "testnet-11",
-  "testnet-12",
-];
+export type NetworkSource = "env" | "node" | "default";
+
+/**
+ * Decide which network wallet operations use:
+ *   1. KASPA_NETWORK, if set (throws if unsupported)
+ *   2. the network the connected node reported
+ *   3. FALLBACK_NETWORK (testnet-10)
+ */
+export function resolveNetwork(): { network: NetworkTypeName; source: NetworkSource } {
+  const env = process.env.KASPA_NETWORK;
+  if (env) {
+    if (!isSupportedNetwork(env)) {
+      throw new Error(
+        `Invalid KASPA_NETWORK: "${env}". Supported: ${SUPPORTED_NETWORKS.join(", ")}`
+      );
+    }
+    return { network: env, source: "env" };
+  }
+  if (nodeNetwork) return { network: nodeNetwork, source: "node" };
+  return { network: FALLBACK_NETWORK, source: "default" };
+}
+
+/**
+ * Record the network id the connected node reported. Ignored for networks
+ * this server does not support. If an env-key wallet was already built on a
+ * different guessed network, it is dropped so the next use rebuilds it; any
+ * pending preview from the old network is then rejected by the drift guard
+ * in transaction.ts.
+ */
+export function noteNodeNetwork(networkId: string): void {
+  if (!isSupportedNetwork(networkId)) {
+    console.error(
+      `[kaspa-mcp] Node reports network "${networkId}", which is not supported for wallet use ` +
+        `(${SUPPORTED_NETWORKS.join(", ")}).`
+    );
+    return;
+  }
+  nodeNetwork = networkId;
+  const env = process.env.KASPA_NETWORK;
+  if (env && env !== networkId) {
+    console.error(
+      `[kaspa-mcp] WARNING: KASPA_NETWORK is "${env}" but the node reports "${networkId}". ` +
+        `KASPA_NETWORK wins; fix one of them.`
+    );
+  }
+  if (walletInstance && walletFollowsNode && walletInstance.getNetworkId() !== networkId) {
+    walletInstance = null;
+    walletFollowsNode = false;
+  }
+}
 
 /**
  * Get or create the wallet singleton from environment variables.
@@ -134,14 +201,7 @@ export function getWallet(): KaspaWallet {
   if (!walletInstance) {
     const mnemonic = process.env.KASPA_MNEMONIC;
     const privateKey = process.env.KASPA_PRIVATE_KEY;
-    const networkEnv = process.env.KASPA_NETWORK || "testnet-12";
-
-    if (!VALID_NETWORKS.includes(networkEnv as NetworkTypeName)) {
-      throw new Error(
-        `Invalid KASPA_NETWORK: "${networkEnv}". Supported: ${VALID_NETWORKS.join(", ")}`
-      );
-    }
-    const network = networkEnv as NetworkTypeName;
+    const { network, source } = resolveNetwork();
 
     const accountIndexStr = process.env.KASPA_ACCOUNT_INDEX || "0";
     const accountIndex = parseInt(accountIndexStr, 10);
@@ -160,6 +220,8 @@ export function getWallet(): KaspaWallet {
         "Either KASPA_MNEMONIC or KASPA_PRIVATE_KEY environment variable must be set for wallet operations"
       );
     }
+    walletFollowsNode = source !== "env";
+    console.error(`[kaspa-mcp] Wallet network: ${network} (source: ${source})`);
   }
   return walletInstance;
 }
@@ -167,11 +229,13 @@ export function getWallet(): KaspaWallet {
 /** Activate a wallet at runtime (e.g. from encrypted file). */
 export function setWalletInstance(wallet: KaspaWallet): void {
   walletInstance = wallet;
+  walletFollowsNode = false;
 }
 
 /** Clear the active wallet. */
 export function clearWalletInstance(): void {
   walletInstance = null;
+  walletFollowsNode = false;
 }
 
 /** Check if a wallet is active or configured (without throwing). */

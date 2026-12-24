@@ -18,7 +18,8 @@
     "wrpc",
     "model-context-protocol",
     "wallet",
-    "testnet-12"
+    "mainnet",
+    "testnet-10"
   ],
   "license": "MIT",
   "dependencies": {
