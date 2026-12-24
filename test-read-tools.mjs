@@ -19,7 +19,7 @@ const { normalizeUtxoEntry, summarizeUtxos, UTXO_DEFAULT_LIMIT } = await import(
   "./dist/tools/kaspa-tools.js"
 );
 const { sompiToKas, bigintToJson } = await import("./dist/types.js");
-const { validateKaspaAddress, assertAddressOnNetwork } = await import(
+const { validateKaspaAddress, assertAddressOnNetwork, prefixForNetworkId } = await import(
   "./dist/services/address-validator.js"
 );
 const kaspa = await import("kaspa-wasm");
@@ -230,6 +230,60 @@ class FakeWasmUtxo {
   let err2;
   try { await broken.request("getInfo"); } catch (e) { err2 = e; }
   check("other errors surface immediately", otherCalls === 1 && err2?.message === "boom");
+}
+
+// 11. The node's network is never guessed.
+{
+  // prefix mapping is strict
+  const prefix = (id) => { try { return prefixForNetworkId(id); } catch (e) { return "THROWS"; } };
+  const ok =
+    prefix("mainnet") === "kaspa" && prefix("testnet-10") === "kaspatest" && prefix("testnet-14") === "kaspatest" &&
+    prefix("devnet") === "kaspadev" && prefix("simnet") === "kaspasim" &&
+    prefix("bogusnet") === "THROWS" && prefix("") === "THROWS" && prefix("testnet") === "THROWS";
+  check("prefixForNetworkId refuses unrecognised networks", ok);
+  let err;
+  try { assertAddressOnNetwork(TN_ADDR, "bogusnet"); } catch (e) { err = e; }
+  check("address check fails closed on an unrecognised node network", /unrecognised network id/.test(err?.message ?? ""));
+}
+
+// 12. getNodeNetworkId(): callers arriving while the first connect is still
+//     detecting the network wait for the answer (the address check used to
+//     be skipped in that window), and an unknown network is an error.
+{
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  let infoCalls = 0;
+  let detectedAt = 0;
+  const noted = [];
+  const c = new KaspaWrpcClient({ endpoint: "ws://127.0.0.1:1", onNetworkDetected: (n) => noted.push(n) });
+  c.rpc = {
+    connect: async () => {},
+    getServerInfo: async () => { infoCalls++; await sleep(150); detectedAt = Date.now(); return { networkId: "testnet-10" }; },
+  };
+  const first = c.getNodeNetworkId();
+  await sleep(40); // socket is "connected" by now, detection still in flight
+  const lateResolved = { at: 0 };
+  const late = c.getNodeNetworkId().then((n) => { lateResolved.at = Date.now(); return n; });
+  const [a, b] = await Promise.all([first, late]);
+  const ok = a === "testnet-10" && b === "testnet-10" && lateResolved.at >= detectedAt && detectedAt > 0 &&
+    infoCalls === 1 && noted.length === 1 && noted[0] === "testnet-10";
+  check("late caller waits for network detection instead of racing it", ok, `getServerInfo calls: ${infoCalls}`);
+
+  const mk = (getServerInfo) => {
+    const k = new KaspaWrpcClient({ endpoint: "ws://127.0.0.1:1" });
+    k.rpc = { connect: async () => {}, getServerInfo };
+    return k;
+  };
+  const outcome = async (k) => { try { return await k.getNodeNetworkId(); } catch (e) { return "THROWS: " + e.message; } };
+  const silent = await outcome(mk(async () => ({})));
+  const failing = await outcome(mk(async () => { throw new Error("rpc down"); }));
+  check("unknown node network is an error, not a skipped check",
+    /did not report/.test(silent) && /rpc down/.test(failing), `${silent} | ${failing}`);
+
+  // a later successful answer is picked up (nothing is cached as "unknown")
+  let n = 0;
+  const flaky = mk(async () => { if (++n < 3) throw new Error("rpc down"); return { networkId: "mainnet" }; });
+  await outcome(flaky);
+  check("network is re-asked after a failed detection", (await outcome(flaky)) === "mainnet", `${n} asks`);
 }
 
 const failed = results.filter((r) => !r.ok);

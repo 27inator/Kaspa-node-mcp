@@ -62,12 +62,16 @@ export function prefixForNetwork(network: kaspa.NetworkType): KaspaAddressPrefix
   }
 }
 
-/** Same mapping from a network id string ("mainnet", "testnet-10", "devnet", "simnet"). */
+/**
+ * Same mapping from a network id string ("mainnet", "testnet-10", "devnet",
+ * "simnet"). Throws on anything unrecognised instead of guessing a prefix.
+ */
 export function prefixForNetworkId(networkId: string): KaspaAddressPrefix {
   if (networkId === "mainnet") return "kaspa";
-  if (networkId === "devnet") return "kaspadev";
-  if (networkId === "simnet") return "kaspasim";
-  return "kaspatest";
+  if (/^testnet-\d+$/.test(networkId)) return "kaspatest";
+  if (/^devnet(-\d+)?$/.test(networkId)) return "kaspadev";
+  if (/^simnet(-\d+)?$/.test(networkId)) return "kaspasim";
+  throw new Error(`unrecognised network id "${networkId}"`);
 }
 
 /**

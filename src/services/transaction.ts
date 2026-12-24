@@ -262,6 +262,34 @@ export interface SubmitResult {
   totalTransactions: number;
 }
 
+/**
+ * The signing boundary's network check. The wallet's network is only a
+ * label; what decides where coins move is the node the transaction is
+ * submitted to. A node looks UTXOs up by public key and ignores the address
+ * prefix, so a wallet labelled testnet pointed at a mainnet node would
+ * happily spend MAINNET coins while the preview said "testnet". Refuse
+ * unless the node itself reports the wallet's network.
+ *
+ * This runs on the same connection that will broadcast, so it also covers a
+ * node that changed since startup, failed network detection, and
+ * KASPA_NETWORK set to something other than the node's network.
+ */
+export function assertNodeMatchesWallet(nodeNetworkId: unknown, walletNetworkId: string): void {
+  if (typeof nodeNetworkId !== "string" || nodeNetworkId.length === 0) {
+    throw new Error(
+      "the node did not report which network it is on — refusing to build or sign a transaction"
+    );
+  }
+  if (nodeNetworkId !== walletNetworkId) {
+    throw new Error(
+      `the node is on "${nodeNetworkId}" but the wallet is on "${walletNetworkId}" — refusing to ` +
+        `build or sign a transaction. Point KASPA_ENDPOINT at a ${walletNetworkId} node, or set ` +
+        `KASPA_NETWORK=${nodeNetworkId} and restart` +
+        (nodeNetworkId === "mainnet" ? " (mainnet moves real funds)." : ".")
+    );
+  }
+}
+
 // ── Internal: shared validation + UTXO fetch ──────────────────────────
 
 interface FetchedContext {
@@ -283,7 +311,8 @@ async function preflight(
   const rpc = await createRpcClient();
 
   try {
-    const { isSynced, virtualDaaScore } = await rpc.getServerInfo();
+    const { isSynced, virtualDaaScore, networkId: nodeNetworkId } = await rpc.getServerInfo();
+    assertNodeMatchesWallet(nodeNetworkId, wallet.getNetworkId());
     if (!isSynced) {
       throw new Error("node is not synced — cannot submit transactions");
     }

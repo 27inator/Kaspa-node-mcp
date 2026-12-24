@@ -83,6 +83,9 @@ export class KaspaWrpcClient {
   // collapse into a single underlying rpc.connect({}). Without this, two
   // callers can race on the same WASM RpcClient.
   private connectPromise: Promise<void> | null = null;
+  // Network id the node last reported. Cleared whenever the socket drops,
+  // so nothing keeps trusting an answer from a previous connection.
+  private nodeNetworkId: string | null = null;
 
   constructor(config: KaspaClientConfig) {
     this.config = {
@@ -99,11 +102,17 @@ export class KaspaWrpcClient {
       rpcConfig.networkId = this.config.networkId;
     }
     this.rpc = new RpcClient(rpcConfig);
+    this.rpc.addEventListener("disconnect", () => {
+      this.nodeNetworkId = null;
+    });
   }
 
   async connect(): Promise<void> {
-    if (this.connected) return;
+    // In-flight connect first: `connected` flips to true before network
+    // detection has finished, and a caller arriving in that window must
+    // wait for the whole thing rather than proceed with the network unknown.
     if (this.connectPromise) return this.connectPromise;
+    if (this.connected) return;
 
     this.connectPromise = (async () => {
       // Track the timeout timer explicitly so we can clear it on a fast
@@ -135,14 +144,32 @@ export class KaspaWrpcClient {
     return this.connectPromise;
   }
 
-  /** Best-effort: a node that cannot answer leaves network selection unchanged. */
+  /**
+   * The network id the node reports ("mainnet", "testnet-10", ...). Asks
+   * the node when it is not known yet (first use, or after a reconnect).
+   * Throws if it cannot be determined — callers that depend on the network
+   * must not guess.
+   */
+  async getNodeNetworkId(): Promise<string> {
+    await this.connect();
+    if (this.nodeNetworkId === null) await this.detectNetwork();
+    if (this.nodeNetworkId === null) {
+      throw new Error("the node did not report which network it is on");
+    }
+    return this.nodeNetworkId;
+  }
+
+  private async detectNetwork(): Promise<void> {
+    const info = await this.request("getServerInfo");
+    if (typeof info.networkId !== "string" || info.networkId.length === 0) return;
+    this.nodeNetworkId = info.networkId;
+    this.config.onNetworkDetected?.(info.networkId);
+  }
+
+  /** Best-effort at connect time; getNodeNetworkId() is the strict path. */
   private async reportNetwork(): Promise<void> {
-    if (!this.config.onNetworkDetected) return;
     try {
-      const info = await this.request("getServerInfo");
-      if (typeof info.networkId === "string") {
-        this.config.onNetworkDetected(info.networkId);
-      }
+      await this.detectNetwork();
     } catch (err) {
       console.error(
         `[kaspa-mcp] Could not read network id from node: ${

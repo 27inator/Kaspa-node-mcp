@@ -10,7 +10,6 @@ import { z } from "zod";
 import { KaspaWrpcClient, toPlainObject } from "../services/kaspa-client.js";
 import { parseKpmPayload } from "../services/kpm-payload.js";
 import { validateKaspaAddress, assertAddressOnNetwork } from "../services/address-validator.js";
-import { getNodeNetwork } from "../services/wallet.js";
 import {
   kaspaAddressLooseSchema,
   hashHexSchema,
@@ -100,14 +99,12 @@ export function registerTools(server: McpServer, client: KaspaWrpcClient): void 
 
   /**
    * Checksum first (no network needed), then make sure every address is on
-   * the node's network. connect() is idempotent and is what makes the
-   * node's network known.
+   * the node's network. Fails closed: if the node's network cannot be
+   * determined, the query is refused rather than answered unchecked.
    */
   async function checkAddresses(addresses: string[]): Promise<void> {
     for (const a of addresses) validateKaspaAddress(a);
-    await client.connect();
-    const net = getNodeNetwork();
-    if (!net) return; // node did not report a recognised network
+    const net = await client.getNodeNetworkId();
     for (const a of addresses) assertAddressOnNetwork(a, net);
   }
 

@@ -39,6 +39,7 @@ Tools whose gate is OFF are **not advertised** in `tools/list` — the model can
 | Body-size DoS | 256 KB body cap, applied *after* auth so unauth requests don't force JSON parsing |
 | Per-request McpServer race | One fresh `McpServer` per `/mcp` request, with shared upstream client |
 | Model self-authorizing a broadcast | `kaspa_send_transaction` builds a preview only; `kaspa_confirm_send_transaction` requires user approval via MCP elicitation or `/dev/tty` — the model cannot synthesize either response |
+| Wallet labelled testnet pointed at a mainnet node (a node ignores address prefixes, so it would spend real coins) | Before building or signing, the node that will receive the transaction must report the wallet's exact network; otherwise the send is refused |
 | Stale preview replayed after parameters changed | Confirm digest includes a server nonce; single-use, 5-min TTL pending map |
 | Confirm-token reuse / leakage | Atomic consume-then-delete; tokens never logged raw (sha256[:16] hashes in audit) |
 | Excessive amount via tool args | Per-tx cap on **amount + priority fee** (`KASPA_MAX_SOMPI_PER_TX`, default 1000 KAS) |
@@ -164,7 +165,7 @@ The legacy `TRANSPORT=http` flag is gone — the server exits 1 if it sees it wi
 | Variable | Default | Purpose |
 |---|---|---|
 | `KASPA_ENDPOINT` | `ws://127.0.0.1:17210` | wRPC Borsh WebSocket URL |
-| `KASPA_NETWORK` | *(auto)* | `mainnet`, `testnet-<n>` (e.g. `testnet-10`, `testnet-12`, `testnet-14`), `devnet`, `simnet`. If unset, the wallet follows the network the connected node reports (new wallets from `kaspa_generate_mnemonic` included); if the node has not answered yet, it falls back to `testnet-10`. **Mainnet always requires `KASPA_NETWORK=mainnet`:** it is never auto-followed from a node, a wallet file stored as mainnet is not activated at unlock, and `kaspa_generate_mnemonic` refuses `network: "mainnet"` without it. If set and the node disagrees, `KASPA_NETWORK` wins and a warning is logged. |
+| `KASPA_NETWORK` | *(auto)* | `mainnet`, `testnet-<n>` (e.g. `testnet-10`, `testnet-12`, `testnet-14`), `devnet`, `simnet`. If unset, the wallet follows the network the connected node reports (new wallets from `kaspa_generate_mnemonic` included); if the node has not answered yet, it falls back to `testnet-10`. **Mainnet always requires `KASPA_NETWORK=mainnet`:** it is never auto-followed from a node, a wallet file stored as mainnet is not activated at unlock, and `kaspa_generate_mnemonic` refuses `network: "mainnet"` without it. If set and the node disagrees, a warning is logged and **sends are refused**: the wallet's network must equal the network the node itself reports. |
 | `KASPA_ACCOUNT_INDEX` | `0` | BIP44 account index |
 | `KASPA_MNEMONIC` |  | BIP39 phrase (alternative to encrypted file) |
 | `KASPA_PRIVATE_KEY` |  | Raw hex private key (unsaveable) |
@@ -317,7 +318,7 @@ The other files in `tests/manual/` (`test-wallet.mjs`, `test-smoke.mjs`, `test-t
 
 ### Read-tool behaviour worth knowing
 
-- **Addresses must belong to the node's network.** A node looks addresses up by public key and ignores the prefix, so a `kaspa:` address queried on a testnet node would silently return that key's testnet balance. The server refuses it instead.
+- **Addresses must belong to the node's network.** A node looks addresses up by public key and ignores the prefix, so a `kaspa:` address queried on a testnet node would silently return that key's testnet balance. The server refuses it instead, and refuses the query altogether if it cannot find out which network the node is on.
 - **Numbers stay exact.** Values above 2^53 (coin supply, block nonce) are returned as decimal strings, never as rounded numbers.
 - **Very large UTXO sets.** `kaspa_get_utxos` lists only the largest entries (totals are still complete). For some addresses a node hangs up instead of answering at all; the tool says so, and the server reconnects by itself within a few seconds.
 - **`kaspa_search_blocks_for_transaction` only reaches back 200 blocks**, about 20 seconds on a 10-blocks-per-second network. For anything older, use `kaspa_find_transaction_in_block` with the block hash.

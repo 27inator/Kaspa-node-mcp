@@ -182,11 +182,6 @@ export function resolveNetwork(): { network: NetworkTypeName; source: NetworkSou
   return { network: FALLBACK_NETWORK, source: "default" };
 }
 
-/** The network the connected node reported, or null if it has not answered yet. */
-export function getNodeNetwork(): NetworkTypeName | null {
-  return nodeNetwork;
-}
-
 /**
  * Record the network id the connected node reported. Ignored for networks
  * this server does not support. If an env-key wallet was already built on a
@@ -207,7 +202,7 @@ export function noteNodeNetwork(networkId: string): void {
   if (env && env !== networkId) {
     console.error(
       `[kaspa-mcp] WARNING: KASPA_NETWORK is "${env}" but the node reports "${networkId}". ` +
-        `KASPA_NETWORK wins; fix one of them.`
+        `The wallet stays on "${env}", and sends are refused until the two agree.`
     );
   }
   if (walletInstance && walletFollowsNode && walletInstance.getNetworkId() !== networkId) {

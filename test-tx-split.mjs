@@ -21,7 +21,7 @@ const KASPA_TEST_MNEMONIC =
 process.env.KASPA_MNEMONIC = KASPA_TEST_MNEMONIC;
 process.env.KASPA_NETWORK = "testnet-12";
 
-const { buildPreview, signAndSubmit, sendKaspa, isSpendable, COINBASE_MATURITY_DAA } =
+const { buildPreview, signAndSubmit, sendKaspa, isSpendable, COINBASE_MATURITY_DAA, assertNodeMatchesWallet } =
   await import("./dist/services/transaction.js");
 const { getWallet, setWalletInstance, KaspaWallet, clearWalletInstance } =
   await import("./dist/services/wallet.js");
@@ -329,6 +329,26 @@ function check(name, ok, detail = "") {
     !isSpendable({ amount: 1n, isCoinbase: true, blockDaaScore: now }, now) &&
     !isSpendable({ amount: 1n, isCoinbase: true }, now);
   check("coin selection: immature coinbase outputs excluded", ok);
+}
+
+// Signing boundary: the node the tx is submitted to must report the
+// wallet's network. A wallet labelled testnet on a mainnet node would spend
+// real mainnet coins (a node ignores the address prefix), so any mismatch —
+// and any node that will not say — is refused before UTXOs are even fetched.
+{
+  const tryIt = (node, wallet) => { try { assertNodeMatchesWallet(node, wallet); return "ok"; } catch (e) { return e.message; } };
+  const ok =
+    tryIt("testnet-10", "testnet-10") === "ok" &&
+    tryIt("mainnet", "mainnet") === "ok" &&
+    tryIt("devnet", "devnet") === "ok" &&
+    /node is on "mainnet" but the wallet is on "testnet-10"/.test(tryIt("mainnet", "testnet-10")) &&
+    /real funds/.test(tryIt("mainnet", "testnet-10")) &&
+    /node is on "testnet-10" but the wallet is on "mainnet"/.test(tryIt("testnet-10", "mainnet")) &&
+    /node is on "testnet-10" but the wallet is on "testnet-12"/.test(tryIt("testnet-10", "testnet-12")) &&
+    /did not report/.test(tryIt(undefined, "testnet-10")) &&
+    /did not report/.test(tryIt("", "testnet-10")) &&
+    /did not report/.test(tryIt(10, "testnet-10"));
+  check("signing refuses when the node's network differs from the wallet's", ok, tryIt("mainnet", "testnet-10").slice(0, 90));
 }
 
 clearWalletInstance();
