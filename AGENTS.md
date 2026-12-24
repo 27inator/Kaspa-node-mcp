@@ -10,13 +10,13 @@
 - **Entry point:** `src/index.ts` — reads capability gates, builds the transport (stdio or hardened HTTP), creates one `McpServer` per HTTP request around a shared upstream client.
 - **Tools:** `src/tools/kaspa-tools.ts` (read-only queries, always registered) · `src/tools/wallet-tools.ts` (wallet setup and two-step send, registered only when gated on).
 - **Services (`src/services/`):** `kaspa-client.ts` (wRPC) · `transaction.ts` (build preview / sign and submit) · `confirmations.ts` + `approval.ts` + `tty.ts` (pending map, human approval) · `wallet.ts`, `wallet-store.ts`, `wallet-unlock.ts` (keys, encrypted file, startup unlock) · `policy.ts`, `rate-limit.ts`, `security.ts` (caps, gates, HTTP checks) · `audit.ts` (JSONL log with redaction) · `kpm-payload.ts` (KPM anchor parsing).
-- **Tests:** eleven automated suites at the repo root (`test-*.mjs`), ordered and run by `run-tests.mjs`. `tests/manual/live-generate.mjs` and `tests/manual/live-send.mjs` are the live-node checks (real coins; not in `npm test`; `live-send.mjs` refuses mainnet). The other `tests/manual/` files are pre-hardening history. `test-wallet-store.mjs` sits at the root but is not in the runner.
+- **Tests:** twelve automated suites at the repo root (`test-*.mjs`), ordered and run by `run-tests.mjs`. `tests/manual/live-read.mjs` (read-only, safe anywhere), `live-generate.mjs` and `live-send.mjs` (real coins; refuses mainnet) are the live-node checks and are not in `npm test`. The other `tests/manual/` files are pre-hardening history. `test-wallet-store.mjs` sits at the root but is not in the runner.
 - **Docs (read on demand):** `README.md` (security model, threat table, env reference, audit events — the source of truth for behaviour) · `docs/PROJECT-STATE.md` (sole live status owner).
 
 ## Build, Test, Lint & Verification Procedures
 Run from the repository root.
 - **Build / typecheck:** `npm run build` (`tsc` → `dist/`; `dist/` is gitignored and every suite imports from it).
-- **Full test:** `npm test` — `pretest` runs `tsc`, then the runner executes the eleven suites in dependency order and halts on the first failure. Verified 2026-12-24 on Node v22.15.0 at `15436e8`: all 11 suites passed in 13.0s.
+- **Full test:** `npm test` — `pretest` runs `tsc`, then the runner executes the twelve suites in dependency order and halts on the first failure. Last verified 2026-12-24 on Node v22.15.0: all 12 suites passed in about 14s.
 - **Single suite:** `npm run build && node test-validation.mjs` (any `test-*.mjs` listed in `run-tests.mjs`).
 - **Lint / format:** none configured. There is no CI; local `npm test` is the only gate.
 - **Verification expectations:** quote the exact command and the observed pass/fail line. Label each claim as independently verified, supplied/assumed, unverified, failed, or not applicable. "Code written" is not "behaviour verified"; say what was not run and why.
@@ -40,6 +40,9 @@ Run from the repository root.
   - Wallet network is resolved in one place, `resolveNetwork()` in `src/services/wallet.ts`: `KASPA_NETWORK` → network reported by the connected node → `testnet-10`. Valid ids: `mainnet`, `testnet-<n>`, `devnet`, `simnet`; address prefixes come from `src/services/address-validator.ts`. Every path that can put a wallet on mainnet (node report, encrypted file, `kaspa_generate_mnemonic` argument) goes through `assertMainnetAllowed()` and fails unless `KASPA_NETWORK=mainnet`. Keep that fail-closed and route any new activation path through it.
   - The vendored `kaspa-wasm` must match the fee and mass rules of the target node. A build older than the node (1.1.0 against Toccata) produced fees 100x too low and every send was rejected. Update it only by copying a new build and editing `vendor/kaspa-wasm/PROVENANCE.md` in the same commit, then re-run the live checks.
   - Coin selection in `src/services/transaction.ts` skips coinbase outputs younger than 1000 DAA; a node rejects a transaction that spends one earlier.
+  - kaspa-wasm returns class instances (e.g. `UtxoEntryReference`) whose only own property is a pointer; their data is behind getters and `toJSON()`. `toPlainObject()` in `src/services/kaspa-client.ts` unwraps them. The hermetic suites never see real node responses, so any new read tool needs a run of `tests/manual/live-read.mjs`.
+  - `new kaspa.Address(bad)` panics inside wasm ("unreachable"). Always go through `validateKaspaAddress()`, which checks with `Address.validate()` first.
+  - bigint values from the node become numbers only when exact, otherwise decimal strings (`bigintToJson`). Do sompi arithmetic in `BigInt`.
 
 ## Security & Authorization Requirements *(Enforced Technically Outside Markdown)*
 - **Sensitive paths — owner approval and an independent review before merge:** `src/services/transaction.ts`, `confirmations.ts`, `approval.ts`, `tty.ts`, `wallet*.ts`, `policy.ts`, `security.ts`, `rate-limit.ts`, `audit.ts`, `src/tools/wallet-tools.ts`, the HTTP middleware in `src/index.ts`, `vendor/kaspa-wasm/`, `package.json` / `package-lock.json`, `run-tests.mjs`, and this file.

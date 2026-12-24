@@ -1,6 +1,6 @@
 # Project State — kaspa-node-mcp
 
-**Last Updated:** 2026-12-24 · **Verified Against Base Commit:** `4e328c6`
+**Last Updated:** 2026-12-24 · **Verified Against Base Commit:** `ba82791`
 **Branch & Working-Tree State:** `hardening` · clean once this file is committed
 **Current Phase:** Maintenance (hardening pass complete per `README.md`; not yet merged to `main`)
 **Two-Axis Profile:** Band 4 × `Moderate` · **Archetype:** local CLI/SDK-style MCP server
@@ -10,14 +10,15 @@
 - **Durable docs:** `README.md` (security model, env reference, live checks) · `AGENTS.md` (commands, invariants, authority rules) · `vendor/kaspa-wasm/PROVENANCE.md`
 
 ## 2. Live Implementation & Verification Status
-- **Automated:** `npm test` (build + 11 suites) passes on Node v22.15.0, 2026-12-24, at `4e328c6`. Suites use a dead endpoint or the mock transaction service.
+- **Automated:** `npm test` (build + 12 suites) passes on Node v22.15.0, 2026-12-24, at `ba82791`. Suites use a dead endpoint or the mock transaction service.
 - **Verified live through the real server over MCP, 2026-12-24** (`tests/manual/live-generate.mjs`, `tests/manual/live-send.mjs`):
   - **Local node** (kaspad 1.2.1-toc.3, private devnet, `ws://`): wallet generated on devnet with a `kaspadev:` address, file unlocked after restart, funded, then signed and sent from the generated wallet; recipient balance arrived. Also sent from an env-mnemonic wallet.
   - **Public node** (testnet-10, `wss://`, server 2.1.0): wallet generated on testnet-10; a funded env-mnemonic wallet signed and sent twice; recipient balances arrived.
   - **`wss://node.kaspaseal.dev`** (testnet-10, server 2.3.0): wallet generated on testnet-10 and unlocked after restart; funded from the kaspaseal faucet; two sends signed from the generated wallet file, both received.
   - **Public mainnet node:** generation refused without `KASPA_NETWORK=mainnet` (no file written); with it, a `kaspa:` wallet was generated and unlocked. Nothing was sent on mainnet; the scratch wallet was deleted unfunded.
   - Approval in every send came by MCP elicitation; the consumed confirm token was rejected on replay.
-- **Unverified:** sending on mainnet (deliberately never attempted); the `/dev/tty` typed-approval fallback against a live node; multi-transaction (chained) sends; simnet and testnets other than testnet-10 against a live node; the HTTP transport against a live node; `test-wallet-store.mjs` (not in the runner).
+- **Read-only tools verified live, 2026-12-24** (`tests/manual/live-read.mjs` against `wss://node.kaspaseal.dev`, testnet-10, server 2.3.0): all 12 tools, 17 steps, run against three addresses — one whose UTXO set makes the node hang up (clear error, server recovered), one with about 289,000 UTXOs (capped list, exact totals), one with a single UTXO. Bugs found and fixed in this pass: `kaspa_get_utxos` crashed for any address with UTXOs; coin supply and nonce were rounded; a bad checksum surfaced as "unreachable"; addresses from another network were answered with the wrong network's balance; no cap on UTXO listings; calls failed for about 4s after a dropped connection.
+- **Unverified:** a real KPM anchor through `kaspa_verify_kpm_anchor` (only the not-an-anchor path was exercised live); sending with a payload; sending on mainnet (deliberately never attempted); the `/dev/tty` typed-approval fallback against a live node; multi-transaction (chained) sends; simnet and testnets other than testnet-10 against a live node; the HTTP transport against a live node; `test-wallet-store.mjs` (not in the runner).
 - **In progress:** nothing.
 
 ## 3. Active Decisions, Failed Hypotheses & Workarounds
