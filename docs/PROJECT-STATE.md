@@ -1,8 +1,8 @@
 # Project State — kaspa-node-mcp
 
-**Last Updated:** 2026-12-24 · **Verified Against Base Commit:** `1e0cda7`
-**Branch & Working-Tree State:** `hardening` · clean once this file is committed
-**Current Phase:** Maintenance (hardening pass complete per `README.md`; not yet merged to `main`)
+**Last Updated:** 2026-12-24 · **Verified Against Base Commit:** `558e78b`
+**Branch & Working-Tree State:** `hardening`; PR #1 carries it into `main` by squash-merge only (owner decision)
+**Current Phase:** Maintenance (hardening pass reviewed and fixed)
 **Two-Axis Profile:** Band 4 × `Moderate` · **Archetype:** local CLI/SDK-style MCP server
 
 ## 1. Objectives & Authoritative Pointers
@@ -10,41 +10,54 @@
 - **Durable docs:** `README.md` (security model, env reference, live checks) · `AGENTS.md` (commands, invariants, authority rules) · `vendor/kaspa-wasm/PROVENANCE.md`
 
 ## 2. Live Implementation & Verification Status
-- **Automated:** `npm test` (build + 12 suites) passes on Node v22.15.0, 2026-12-24, at `1e0cda7`. Suites use a dead endpoint or the mock transaction service.
-- **Verified live through the real server over MCP, 2026-12-24** (`tests/manual/live-generate.mjs`, `tests/manual/live-send.mjs`):
-  - **Local node** (kaspad 1.2.1-toc.3, private devnet, `ws://`): wallet generated on devnet with a `kaspadev:` address, file unlocked after restart, funded, then signed and sent from the generated wallet; recipient balance arrived. Also sent from an env-mnemonic wallet.
-  - **Public node** (testnet-10, `wss://`, server 2.1.0): wallet generated on testnet-10; a funded env-mnemonic wallet signed and sent twice; recipient balances arrived.
-  - **`wss://node.kaspaseal.dev`** (testnet-10, server 2.3.0): wallet generated on testnet-10 and unlocked after restart; funded from the kaspaseal faucet; two sends signed from the generated wallet file, both received.
-  - **Public mainnet node:** generation refused without `KASPA_NETWORK=mainnet` (no file written); with it, a `kaspa:` wallet was generated and unlocked. Nothing was sent on mainnet; the scratch wallet was deleted unfunded.
-  - Approval in every send came by MCP elicitation; the consumed confirm token was rejected on replay.
-- **Read-only tools verified live, 2026-12-24** (`tests/manual/live-read.mjs` against `wss://node.kaspaseal.dev`, testnet-10, server 2.3.0): all 12 tools, 17 steps, run against three addresses — one whose UTXO set makes the node hang up (clear error, server recovered), one with about 289,000 UTXOs (capped list, exact totals), one with a single UTXO. Bugs found and fixed in this pass: `kaspa_get_utxos` crashed for any address with UTXOs; coin supply and nonce were rounded; a bad checksum surfaced as "unreachable"; addresses from another network were answered with the wrong network's balance; no cap on UTXO listings; calls failed for about 4s after a dropped connection.
-- **Network checks verified live, 2026-12-24 (read-only probes, unfunded throwaway keys):** a preview is refused when the node is on testnet-10 and the wallet is labelled testnet-12; refused when the node is on **mainnet** and the wallet is labelled testnet-10; proceeds to the UTXO stage when both are testnet-10. After the node dropped the socket, the node's network was asked again (2 detections) once the client reconnected.
-- **Unverified:** a real KPM anchor through `kaspa_verify_kpm_anchor` (only the not-an-anchor path was exercised live); sending with a payload; sending on mainnet (deliberately never attempted); the `/dev/tty` typed-approval fallback against a live node; multi-transaction (chained) sends; simnet and testnets other than testnet-10 against a live node; the HTTP transport against a live node; `test-wallet-store.mjs` (not in the runner).
+- **Automated:** `npm test` (build + 13 suites) passes on Node v22.15.0, 2026-12-24, at `558e78b` (`✓ all 13 suites passed in 42.1s`). The real `~/.kaspa-mcp/audit.log` was the same size before and after; no server process was left behind. Each check added in the last fix round was seen to fail with its fix removed.
+- **Test harness, by hand:** a suite interrupted while its server was listening left no server; with another server already on its port the suite failed instead of passing against it.
+- **Terminal, by hand with a real terminal attached:** three queued prompts timed out one after another, left no shell, echo back on; `test-wallet-unlock.mjs` 14/14 including its terminal-only check.
+- **Private local devnet** (kaspad 1.2.1-toc.3, loopback, no peers; real server over MCP; every send received):
+  - *Final build:* typed `/dev/tty` approval in HTTP mode (wrong text refused, another preview's digest refused, `APPROVE <digest>` signed and sent; server stopped while a prompt waited left no prompt shell), 9/9 steps. A stdio client that approved and closed the pipe at once: outcome and transaction id in the audit log, 3 of 3 (before the fix: an approved record and no outcome, 3 of 3).
+  - *Build before the last fix round (signing path unchanged since, except the "already" rule):* plain send; 4,560-byte payload made to look like transaction details (shown as hex, details first and last); 9-byte text payload; 0.05 KAS priority fee; 9,000 KAS in 4 chained transactions; each fee equal to its preview. A preview was refused with the wallet labelled `testnet-12` on the devnet node.
+- **Node client, loopback, final build:** after 1, 3 and 20 timed-out connects the client reconnects once a node is up (first or second call).
+- **Read-only tools, final build:** `tests/manual/live-read.mjs` against `wss://node.kaspaseal.dev` (testnet-10, server 2.3.0), all 17 steps.
+- **Earlier builds of this branch, 2026-12-24:** one 0.2 KAS testnet-10 send through `wss://node.kaspaseal.dev`; wallet generation as the first call on devnet and testnet-10, refusal on a public mainnet node without `KASPA_NETWORK=mainnet`; the round trips recorded in commit `d4f03c7`.
+- **Unverified:** payload, priority-fee and chained sends and the typed approval on a public network (private devnet only); any send on mainnet (never attempted); a real KPM anchor through `kaspa_verify_kpm_anchor`; simnet and testnets other than testnet-10; whether a browser page can reach the loopback port without an `Origin` header; the node's exact wording for a duplicate transaction (the "already" rule is from memory of the node's source).
 - **In progress:** nothing.
 
 ## 3. Active Decisions, Failed Hypotheses & Workarounds
-- **Found 2026-12-24 (automated commit review, then widened):** the wallet's network is only a label; before this fix a wallet labelled testnet on a mainnet node could have spent mainnet coins with a preview that said "testnet". Now enforced at the signing boundary.
-- **Decisions (owner, 2026-12-24):** network selection is `KASPA_NETWORK` → node-reported network → `testnet-10`; mainnet always requires `KASPA_NETWORK=mainnet` on every activation path.
+- **Review, 2026-12-24:** four independent read-only reviews of `main..hardening` (signing; keys and network; transport; read path and tests), three rounds, final verdict Approve from each, then Approve from each again on the last small fixes. The reviewers were AI agents, not a human security reviewer.
+- **Decisions (owner, 2026-12-24):** network is `KASPA_NETWORK` → node-reported → `testnet-10` placeholder; mainnet always needs `KASPA_NETWORK=mainnet`; for the wallet file `KASPA_NETWORK` wins over the file's label; the old single-call `sendKaspa` is deleted; PR #1 is squash-merged so the legacy scripts never reach `main`.
+- **A recovery phrase was committed in `950d1d6`** (three legacy scripts under `tests/manual/`, now deleted). It stays readable in the `hardening` branch history and the PR's refs on GitHub. Treat that wallet as burned on every network.
 - **Failed hypotheses / negative memory:**
-  - `kaspa-wasm` 1.1.0 cannot send to a Toccata node: fees come out 100x under the node's minimum (2036 vs 203600 sompi) and the transaction is rejected as non-standard.
-  - Spending fresh mining rewards fails with "immature UTXO"; coin selection must skip them.
-  - The public kaspanet TN10 faucet blocks automated clients (HTTP 403). The kaspaseal faucet (`faucet.kaspaseal.dev`) works headlessly.
+  - `kaspa-wasm` 1.1.0 cannot send to a Toccata node (fees 100x too low).
+  - Spending fresh mining rewards fails with "immature UTXO"; coin selection skips them.
+  - Closing a wasm client whose connect is still in flight, or starting a second connect beside it, crashes the process against a port that accepts and stays silent (unhandled `ws` error). `ConnectStrategy.Fallback` crashes the same way through the library's own timeout. One attempt is kept and waited on instead.
+  - The public kaspanet TN10 faucet blocks automated clients; `faucet.kaspaseal.dev` works headlessly.
 - **Temporary workarounds:** none.
 
 ## 4. Known Limitations, Active Risks & Live Open Questions
 - **Known limitations / deferred debt:**
   - No CI and no linter; local `npm test` is the only gate, and the live checks are manual.
-  - `npm test` appends to the real `~/.kaspa-mcp/audit.log` because some suites do not override `HOME`.
-  - `test-wallet-store.mjs` is at the repo root but absent from `run-tests.mjs`, and it uses the real home directory.
-  - `test-audit-rate-limit.mjs` passes but prints `audit serialize failed for rate_limited: Do not know how to serialize a BigInt`; not yet determined whether that is an intended test case.
-  - The coinbase maturity threshold is a fixed 1000 DAA, conservative on networks slower than 10 blocks per second.
-  - `kaspa_generate_mnemonic` needs a controlling terminal; clients that launch the server without one cannot generate wallets.
+  - No cumulative spend limit: the cap is per transaction, and approvals are not counted over time.
+  - After a connect timeout the wasm client's attempt stays open in the background, so the process ends only through its shutdown handler. Against a port that accepts and stays silent it waits on that one socket and does not retry until the peer closes it (recovery there is untested). A failed send during a node outage leaves its own short-lived client behind the same way.
+  - An approved send can still end with no recorded outcome (`README.md` says how to spot it in the log): the server is killed outright; the 75-second shutdown wait runs out (the steps before a submit can take 150 seconds with a very slow node, the wait prints nothing while it runs, and a second Ctrl-C is ignored during it); or an approval arrives more than 200 ms into a signal-triggered shutdown while the client is still attached.
+  - In `signAndSubmit()` the send connection is closed (`rpc.disconnect()`, awaited with no time limit) before the outcome is recorded. If that call hung or crashed, for example on a connection that dropped right after the submit, a broadcast transaction would have no recorded id. Found by review, not reproduced.
+  - The 5xx log line does not strip control characters from the error message. A prompt shell that ignores SIGTERM is left behind when the server exits within 2 seconds.
+  - On load the wallet file's scrypt parameters are not read from the file, and bad JSON or an unknown version is reported as a wrong password. The file's `network` and `accountIndex` are not authenticated (hence `KASPA_NETWORK` wins).
+  - An unknown value for a gate variable is treated as off without a warning. The prompt queue has no length limit. The elicitation request has no timeout, and a confirm call ignores client cancellation. The signing rate limit is charged before the token's format is checked.
+  - A short plain-text payload is shown as text and may contain `:`, `/`, `.`, `@`, so it can show a URL or a line shaped like a detail, inside the labelled payload block.
+  - `kaspa_verify_kpm_anchor` without `expectedHash` reports `verified` for any well-formed anchor (its description says so).
+  - Coin selection is smallest-first, and the coinbase maturity threshold is a fixed 1000 DAA.
+  - `kaspa_generate_mnemonic` needs a controlling terminal.
+  - Weak or untested spots in the suites: `preflight()` calling `assertNodeMatchesWallet()`, the wiring of shutdown to `finishSendsBeforeExit()`, and the wasm adapter in `signAndSubmit()` are covered only by the live checks; the `disconnect` listener that forgets the node's network, `parseKpmPayload`, the cleanup after a failed wallet-file write and the prompt's forced-kill path have no test; three checks ("TxParams JSON-roundtrips cleanly", the duplicate singleton check, "no bearer / no mnemonic in log") cannot fail in practice.
 - **Active risks:**
-  - The vendored wasm is a Toccata build; behaviour against a pre-Toccata node is unverified (both public nodes tested were 2.1.0).
-  - The Band 4 changes made on 2026-12-24 have had no independent review.
+  - Approval by elicitation is only as strong as the MCP client; approval on a shared terminal can be typed by an agent that has a shell there.
+  - The HTTP rate limit runs before authentication on one shared bucket, so a local flood can lock out the real client; audit writes fail open. Both are documented in `README.md`; the reviewers judged neither a blocker; neither has been explicitly accepted by the owner.
+  - The vendored wasm is a Toccata build; behaviour against a pre-Toccata node is unverified.
 - **Live open questions for the owner:**
-  - Merge `hardening` to `main` now, or after an independent review?
+  - Accept the two documented trade-offs above (shared pre-auth rate limit; audit fail-open), or change them?
+  - Close the send connection only after the outcome is recorded (or with a time limit)? Small change in `src/services/transaction.ts`, a sensitive path.
+  - Does Band 4 here call for a human security review beyond the agent reviews?
 
 ## 5. Next Recommended Action
-1. Restart the running MCP server so it loads the new build.
-2. Independent review of the Band 4 changes (`src/services/wallet.ts`, `wallet-unlock.ts`, `transaction.ts`, `vendor/kaspa-wasm/`) before merging to `main`.
+1. If PR #1 is still open: squash-merge it (never a merge commit, which would carry the committed phrase into `main`).
+2. Restart the running MCP server so it loads the new build.
+3. Move any funds off the wallet whose phrase was committed, and stop using it.
