@@ -32,6 +32,9 @@
  *                      the server follows the node)
  *   --amount <KAS>     default 1
  *   --to <address>     default: account 1 of the same mnemonic
+ *   --payload <hex>    attach this payload; the run then also checks that
+ *                      the approval prompt ends with the transaction details
+ *   --priority-fee <sompi>  add a priority fee (whole sompi)
  *   --approve          actually broadcast; without it the run stops after
  *                      the preview and declines the confirmation
  */
@@ -51,6 +54,8 @@ function arg(name, fallback) {
 const endpoint = arg("endpoint");
 const network = arg("network");
 const amount = arg("amount", "1");
+const payload = arg("payload");
+const priorityFee = arg("priority-fee");
 const approve = process.argv.includes("--approve");
 let to = arg("to");
 
@@ -88,6 +93,9 @@ const env = {
     ? { KASPA_WALLET_PASSWORD: process.env.KASPA_WALLET_PASSWORD }
     : { KASPA_MNEMONIC: process.env.KASPA_MNEMONIC }),
   ...(network ? { KASPA_NETWORK: network } : {}),
+  // Passed through when set, to try a send large enough to need several
+  // chained transactions (the default cap is 1000 KAS).
+  ...(process.env.KASPA_MAX_SOMPI_PER_TX ? { KASPA_MAX_SOMPI_PER_TX: process.env.KASPA_MAX_SOMPI_PER_TX } : {}),
 };
 
 const transport = new StdioClientTransport({
@@ -106,10 +114,15 @@ const client = new Client(
 
 let expectedDigest = null;
 let elicitationSeen = false;
+let approvalMessage = "";
 client.setRequestHandler(ElicitRequestSchema, async (req) => {
   elicitationSeen = true;
   const message = req.params.message ?? "";
-  console.log("\n── approval prompt from server ──\n" + message + "\n─────────────────────────────────\n");
+  approvalMessage = message;
+  // A long payload is cut in the middle for this printout only.
+  const shown = message.split("\n");
+  const printed = shown.length > 40 ? [...shown.slice(0, 18), `   … ${shown.length - 36} lines …`, ...shown.slice(-18)] : shown;
+  console.log("\n── approval prompt from server ──\n" + printed.join("\n") + "\n─────────────────────────────────\n");
   const digestMatches = expectedDigest !== null && message.includes(`digest: ${expectedDigest}`);
   if (approve && digestMatches) {
     return { action: "accept", content: { confirmed: true } };
@@ -181,15 +194,44 @@ const toBefore = await call("kaspa_get_balance", { address: to });
 const toBeforeSompi = BigInt(toBefore.data.balance ?? 0);
 
 // 4. Preview.
-const preview = await call("kaspa_send_transaction", { to, amount });
+const preview = await call("kaspa_send_transaction", {
+  to, amount,
+  ...(payload ? { payload } : {}),
+  ...(priorityFee ? { priorityFee: Number(priorityFee) } : {}),
+});
 step("preview built", !preview.isError && typeof preview.data.confirm_token === "string",
-  preview.isError ? preview.text : `digest ${preview.data.digest}`);
+  preview.isError ? preview.text : `digest ${preview.data.digest}, fee ${preview.data.fee ?? preview.data.feeSompi ?? "?"}`);
 expectedDigest = preview.data.digest;
-console.log(String(preview.data.preview ?? ""));
+const previewText = String(preview.data.preview ?? "");
+if (!payload) console.log(previewText);
+if (payload) {
+  // The details must be the first and the last thing the approver reads,
+  // with the whole payload in between and nothing after them.
+  const lines = previewText.split("\n");
+  const first = lines.indexOf("TRANSACTION TO APPROVE");
+  const last = lines.findIndex((l) => l.startsWith("TRANSACTION TO APPROVE (the same details again"));
+  const endOfPayload = lines.lastIndexOf("END OF PAYLOAD");
+  const tail = lines.slice(last + 1);
+  const hexShown = lines.filter((l) => /^    [0-9a-f]+$/.test(l)).join("").replace(/ /g, "");
+  const textShown = lines.find((l) => l.startsWith("  text:   "));
+  step("preview with a payload: details first and last, payload in between",
+    first === 0 && last > endOfPayload && endOfPayload > 0 &&
+      tail.some((l) => l.startsWith("to:      " + to)) && tail.some((l) => l.startsWith("amount:")) &&
+      tail.some((l) => l.startsWith("fee:")) && /^payload: \d+ bytes, sha256 [0-9a-f]{64}$/.test(tail[tail.length - 1]) &&
+      (textShown !== undefined || hexShown === payload.toLowerCase()),
+    `${lines.length} lines; payload shown as ${textShown ? "text" : "hex"}; last line: ${tail[tail.length - 1]?.slice(0, 40)}…`);
+}
 
 // 5. Confirm (approval via elicitation).
 const confirm = await call("kaspa_confirm_send_transaction", { confirm_token: preview.data.confirm_token });
 step("server asked for approval by elicitation", elicitationSeen);
+if (payload) {
+  const msgLines = approvalMessage.split("\n").filter((l) => l !== "");
+  const lastDetails = msgLines.map((l) => l.startsWith("TRANSACTION TO APPROVE (the same details again")).lastIndexOf(true);
+  step("approval prompt: no payload line comes after the transaction details",
+    lastDetails > 0 && !msgLines.slice(lastDetails).some((l) => /^    [0-9a-f]+$/.test(l) || l.startsWith("  text:")),
+    `${msgLines.length} lines`);
+}
 
 if (!approve) {
   step("declined confirmation is refused", confirm.isError, confirm.text.replace(/\s+/g, " ").slice(0, 120));

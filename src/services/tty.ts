@@ -83,7 +83,7 @@ const PROMPT_SCRIPT_ECHO_OFF =
   `trap 'stty "$saved" </dev/tty 2>/dev/null; exit 130' INT; ` +
   `trap 'stty "$saved" </dev/tty 2>/dev/null; exit 143' TERM; ` +
   `printf '%s' "$1" >/dev/tty; ` +
-  `stty -echo </dev/tty; ` +
+  `stty -echo </dev/tty || { echo "stty -echo failed" >&2; exit 2; }; ` +
   `IFS= read -r REPLY </dev/tty || exit 1; ` +
   // Explicit success-path restore (EXIT trap also runs, but doing it here
   // keeps behavior obvious if the trap is ever altered).
@@ -102,11 +102,61 @@ const PROMPT_SCRIPT_ECHO_ON =
   `IFS= read -r REPLY </dev/tty; ` +
   `printf '%s' "$REPLY"`;
 
-async function runChildPrompt(
+// How long a stopped prompt's shell gets to restore the terminal and exit
+// before it is killed outright.
+const STOP_GRACE_MS = 2_000;
+
+// One prompt at a time. Two overlapping prompts would fight over the
+// keyboard and over the terminal's echo setting: the second would save the
+// "echo off" state left by the first as the state to restore, leaving the
+// terminal without echo and showing a password in the clear in between.
+const enqueuePrompt = makeSerialQueue();
+
+function runChildPrompt(
   prompt: string,
   echoOff: boolean,
   opts: PromptOptions
 ): Promise<string> {
+  return enqueuePrompt(() => runChildPromptNow(prompt, echoOff, opts));
+}
+
+/**
+ * Returns a function that runs the tasks it is given strictly one after
+ * another, in the order they were handed over. A task that fails does not
+ * hold up the ones behind it. A task's own timeout only starts when the
+ * task does.
+ */
+export function makeSerialQueue(): <T>(task: () => Promise<T>) => Promise<T> {
+  let tail: Promise<unknown> = Promise.resolve();
+  return <T>(task: () => Promise<T>): Promise<T> => {
+    const run = tail.then(task);
+    tail = run.catch(() => undefined);
+    return run;
+  };
+}
+
+// Prompts whose shell is still running, and whether the server is on its
+// way out. At shutdown every waiting prompt is stopped (its shell restores
+// the terminal's echo setting on the way) and no new one is started.
+// Otherwise the shell would stay on the terminal, possibly with echo off,
+// after the server that would have read its answer has gone.
+const activePromptStops = new Set<() => void>();
+let promptsClosed = false;
+
+/** Stop every prompt still waiting and refuse new ones. Used at shutdown. */
+export function stopActivePrompts(): void {
+  promptsClosed = true;
+  for (const stopPrompt of [...activePromptStops]) stopPrompt();
+}
+
+async function runChildPromptNow(
+  prompt: string,
+  echoOff: boolean,
+  opts: PromptOptions
+): Promise<string> {
+  if (promptsClosed) {
+    throw new PromptAbortedError();
+  }
   if (!isTtyAvailable()) {
     throw new TtyUnavailableError("could not open /dev/tty");
   }
@@ -118,44 +168,64 @@ async function runChildPrompt(
       // stdout (the response), inherits stderr so any shell error prints
       // to the operator's logs.
       stdio: ["ignore", "pipe", "inherit"],
+      // The shell needs to find stty and nothing else. In particular it must
+      // not inherit KASPA_MNEMONIC, KASPA_WALLET_PASSWORD or the bearer token.
+      env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
     });
 
     let stdout = "";
     child.stdout.on("data", (b) => (stdout += b.toString("utf8")));
 
     let timer: NodeJS.Timeout | undefined;
+    let killTimer: NodeJS.Timeout | undefined;
     let settled = false;
+    // Set when the prompt is being stopped (timeout or abort). The promise
+    // still only settles once the shell has EXITED: until then it may be
+    // about to restore the terminal's echo setting, and the next queued
+    // prompt must not start (and save the wrong setting) before it has.
+    let stopReason: Error | undefined;
+
+    const stopForShutdown = () => stop(new PromptAbortedError());
+    activePromptStops.add(stopForShutdown);
 
     const settle = (fn: () => void) => {
       if (settled) return;
       settled = true;
+      activePromptStops.delete(stopForShutdown);
       if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
       if (opts.signal) opts.signal.removeEventListener("abort", onAbort);
       fn();
     };
 
-    const onAbort = () => {
+    const stop = (reason: Error) => {
+      if (stopReason) return;
+      stopReason = reason;
       try { child.kill("SIGTERM"); } catch { /* noop */ }
-      settle(() => reject(new PromptAbortedError()));
+      // A shell that ignores SIGTERM must not hold the queue for ever.
+      killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch { /* noop */ }
+      }, STOP_GRACE_MS);
     };
+
+    const onAbort = () => stop(new PromptAbortedError());
     if (opts.signal) {
       if (opts.signal.aborted) {
-        try { child.kill("SIGTERM"); } catch { /* noop */ }
-        return reject(new PromptAbortedError());
+        stop(new PromptAbortedError());
+      } else {
+        opts.signal.addEventListener("abort", onAbort);
       }
-      opts.signal.addEventListener("abort", onAbort);
     }
 
     if (opts.timeoutMs && opts.timeoutMs > 0) {
-      timer = setTimeout(() => {
-        try { child.kill("SIGTERM"); } catch { /* noop */ }
-        settle(() => reject(new PromptTimeoutError(opts.timeoutMs!)));
-      }, opts.timeoutMs);
+      timer = setTimeout(() => stop(new PromptTimeoutError(opts.timeoutMs!)), opts.timeoutMs);
     }
 
-    child.on("error", (e) => settle(() => reject(e)));
+    child.on("error", (e) => settle(() => reject(stopReason ?? e)));
     child.on("close", (code) => {
-      if (code === 0) {
+      if (stopReason) {
+        settle(() => reject(stopReason));
+      } else if (code === 0) {
         settle(() => resolve(stdout));
       } else {
         settle(() => reject(new Error(`prompt exited with code ${code}`)));

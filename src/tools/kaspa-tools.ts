@@ -1,8 +1,9 @@
 /**
- * Kaspa Node MCP tools.
+ * Kaspa Node MCP tools: the read-only queries.
  *
- * All tools are read-only. This MCP server never submits transactions
- * or modifies node state. It's designed for verification and monitoring.
+ * Nothing in this file submits a transaction or changes node state. The
+ * wallet and send tools live in wallet-tools.ts and are registered only when
+ * their gates are on.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -526,59 +527,92 @@ Returns:
 
       const visited = new Set<string>();
       const queue = [...dagInfo.tipHashes];
+      // blocksChecked counts blocks actually read. Blocks the node could not
+      // return are counted separately and turn the result into an error, so
+      // "not found" never covers blocks nobody looked at.
       let blocksChecked = 0;
+      let blocksUnreadable = 0;
+      let unreadableInARow = 0;
+      let lastError = "";
 
-      while (queue.length > 0 && blocksChecked < maxBlocks) {
+      while (queue.length > 0 && blocksChecked + blocksUnreadable < maxBlocks) {
         const hash = queue.shift()!;
         if (visited.has(hash)) continue;
         visited.add(hash);
-        blocksChecked++;
 
+        // Only the node call sits in the try: a block is "unreadable" when
+        // the node did not hand it over, not when something later in this
+        // loop goes wrong.
+        let block: GetBlockResponse["block"];
         try {
           const blockData = (await client.request("getBlock", {
             hash,
             includeTransactions: true,
           })) as unknown as GetBlockResponse;
-
-          const txIds = blockData.block.verboseData?.transactionIds ?? [];
-          if (txIds.includes(transactionId)) {
-            const tx = blockData.block.transactions?.find(
-              (t) => t.verboseData?.transactionId === transactionId
-            );
-
-            const result: Record<string, unknown> = {
-              found: true,
-              transactionId,
-              blockHash: hash,
-              blockDaaScore: blockData.block.header.daaScore,
-              blockTimestamp: blockData.block.header.timestamp,
-              isChainBlock: blockData.block.verboseData?.isChainBlock,
-              blocksSearched: blocksChecked,
-            };
-
-            if (tx?.payload) {
-              result.kpmPayload = parseKpmPayload(tx.payload);
-            }
-
-            return {
-              content: [{
-                type: "text" as const,
-                text: JSON.stringify(result, null, 2),
-              }],
-            };
+          if (!blockData?.block?.header) {
+            throw new Error("the node returned no block for this hash");
           }
-
-          // Add parent hashes to queue (level 0 parents)
-          const parents = blockData.block.header.parentsByLevel?.[0] ?? [];
-          for (const parent of parents) {
-            if (!visited.has(parent)) {
-              queue.push(parent);
-            }
-          }
+          block = blockData.block;
         } catch (err) {
-          // Block might be pruned or unavailable — skip
+          blocksUnreadable++;
+          unreadableInARow++;
+          lastError = err instanceof Error ? err.message : String(err);
+          // Several in a row means the node is not answering; stop instead
+          // of working through the rest of the queue one timeout at a time.
+          if (unreadableInARow >= 3) break;
           continue;
         }
+
+        blocksChecked++;
+        unreadableInARow = 0;
+
+        const txIds = block.verboseData?.transactionIds ?? [];
+        if (txIds.includes(transactionId)) {
+          const tx = block.transactions?.find(
+            (t) => t.verboseData?.transactionId === transactionId
+          );
+
+          const result: Record<string, unknown> = {
+            found: true,
+            transactionId,
+            blockHash: hash,
+            blockDaaScore: block.header.daaScore,
+            blockTimestamp: block.header.timestamp,
+            isChainBlock: block.verboseData?.isChainBlock,
+            blocksSearched: blocksChecked,
+          };
+
+          if (tx?.payload) {
+            result.kpmPayload = parseKpmPayload(tx.payload);
+          }
+
+          return {
+            content: [{
+              type: "text" as const,
+              text: JSON.stringify(result, null, 2),
+            }],
+          };
+        }
+
+        // Add parent hashes to queue (level 0 parents)
+        const parents = block.header.parentsByLevel?.[0] ?? [];
+        for (const parent of parents) {
+          if (!visited.has(parent)) {
+            queue.push(parent);
+          }
+        }
+      }
+
+      // "Not found" is only said about blocks that were read. If the node
+      // failed to return even one, the transaction may be in that one (and
+      // in everything behind it, which was then never reached).
+      if (blocksUnreadable > 0) {
+        throw new Error(
+          `search incomplete: the node did not return ${blocksUnreadable} of the blocks asked for` +
+            (unreadableInARow >= 3 ? ` (${unreadableInARow} in a row, so the search stopped)` : "") +
+            `. Last error: ${lastError}. ${blocksChecked} block(s) were read without finding the ` +
+            `transaction. This is not a "not found" result.`
+        );
       }
 
       return {
@@ -588,7 +622,8 @@ Returns:
             found: false,
             transactionId,
             blocksSearched: blocksChecked,
-            message: `Transaction not found in the last ${blocksChecked} blocks. It may be in an older block, not yet confirmed, or the transaction ID may be incorrect.`,
+            message:
+              `Transaction not found in the last ${blocksChecked} blocks. It may be in an older block, not yet confirmed, or the transaction ID may be incorrect.`,
           }, null, 2),
         }],
       };
@@ -615,7 +650,7 @@ Args:
   - expectedHash: (optional) the event hash or merkle root you expect to find — if provided, the tool verifies it matches
 
 Returns:
-  - verified: whether the KPM anchor was found and valid
+  - verified: true when the payload is a well-formed KPM anchor and, if expectedHash was given, it matches. Without expectedHash this says nothing about WHICH data was anchored
   - anchorMode: INDIVIDUAL or MERKLE
   - hash: the 32-byte hash from the on-chain payload
   - hashMatch: whether expectedHash matches (if provided)`,
@@ -647,7 +682,7 @@ Returns:
             type: "text" as const,
             text: JSON.stringify({
               verified: false,
-              error: `Failed to fetch block ${blockHash}: ${(err as Error).message}`,
+              error: `Failed to fetch block ${blockHash}: ${err instanceof Error ? err.message : String(err)}`,
             }, null, 2),
           }],
         };

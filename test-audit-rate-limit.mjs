@@ -20,8 +20,10 @@ import { mkdtempSync, rmSync, readFileSync, existsSync, statSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const TMP_HOME = mkdtempSync(join(tmpdir(), "kaspa-mcp-audit-"));
-process.env.HOME = TMP_HOME;
+import { applyHermeticEnv, hermeticEnv, startServer } from "./hermetic-env.mjs";
+
+// Temp HOME, no inherited KASPA_* variables, dead node endpoints.
+const TMP_HOME = applyHermeticEnv();
 delete process.env.KASPA_WALLET_PASSWORD;
 delete process.env.KASPA_MNEMONIC;
 delete process.env.KASPA_PRIVATE_KEY;
@@ -424,7 +426,7 @@ async function runHttpSection() {
   const httpHome = mkdtempSync(join(tmpdir(), "kaspa-mcp-audit-http-"));
 
   const env = {
-    ...process.env,
+    ...hermeticEnv(),
     HOME: httpHome,
     KASPA_ENABLE_HTTP: "1",
     KASPA_MCP_TOKEN: TOKEN,
@@ -444,7 +446,7 @@ async function runHttpSection() {
   delete env.KASPA_WALLET_PASSWORD;
   delete env.KASPA_PRIVATE_KEY;
 
-  const server = spawn("node", ["dist/index.js"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  const server = startServer(env);
   let stderr = "";
   server.stderr.on("data", (b) => (stderr += b.toString()));
 
@@ -461,20 +463,13 @@ async function runHttpSection() {
     });
   }
 
-  // Wait for bind
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    try {
-      const r = await rawRequest({ path: "/health", headers: { authorization: `Bearer ${TOKEN}` } });
-      if (r.status === 200 || r.status === 503) break;
-    } catch {}
-    await sleep(120);
-  }
+  // Wait until this child says it is listening (no probe requests, so the
+  // tight rate-limit bucket below is still full when the checks start).
+  await server.listening;
 
   try {
     // ── D1: rate limit eventually fires under capacity 3 + 0 refill.
-    //    The wait-for-listener loop above already consumed some bucket
-    //    tokens, so we don't assert an exact prefix length — instead we
+    //    We don't assert an exact prefix length — instead we
     //    require that within capacity+probe count requests, the bucket
     //    transitions from healthy to rate-limited, and once limited it
     //    STAYS limited (refill=0).

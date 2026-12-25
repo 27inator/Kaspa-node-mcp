@@ -15,9 +15,12 @@ import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { applyHermeticEnv } from "./hermetic-env.mjs";
+
 // HOME decides where the wallet file and audit log live (read at import).
-const TMP_HOME = mkdtempSync(join(tmpdir(), "kaspa-mcp-network-"));
-process.env.HOME = TMP_HOME;
+// Temp HOME, no inherited KASPA_* variables (a KASPA_NETWORK exported in the
+// developer's shell would change what this suite tests), dead endpoints.
+const TMP_HOME = applyHermeticEnv();
 const FILE_PW = "network-suite-password-123456";
 process.env.KASPA_WALLET_PASSWORD = FILE_PW; // startup unlock, headless
 process.env.KASPA_ENABLE_SIGNING = "1";

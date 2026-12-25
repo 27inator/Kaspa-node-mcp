@@ -7,15 +7,22 @@
  *   - bad addresses give a clean error (no wasm "unreachable" panic text)
  *   - an address from another network is refused
  *
+ *   - the real tool handlers check addresses against the node's network
+ *     before asking for anything, and block search never reports "not
+ *     found" for blocks it could not read
+ *
  * Regression cover for a bug found on a live node: kaspa_get_utxos threw
  * "Cannot read properties of undefined (reading 'amount')" for any address
  * that had UTXOs, because wasm objects were never unwrapped.
  */
 
 import "./dist/services/setup.js"; // WebSocket polyfill (no-op on modern Node)
+import { applyHermeticEnv } from "./hermetic-env.mjs";
+
+applyHermeticEnv(); // temp HOME, no inherited KASPA_* variables, dead endpoints
 
 const { toPlainObject, KaspaWrpcClient } = await import("./dist/services/kaspa-client.js");
-const { normalizeUtxoEntry, summarizeUtxos, UTXO_DEFAULT_LIMIT } = await import(
+const { normalizeUtxoEntry, summarizeUtxos, UTXO_DEFAULT_LIMIT, registerTools } = await import(
   "./dist/tools/kaspa-tools.js"
 );
 const { sompiToKas, bigintToJson } = await import("./dist/types.js");
@@ -284,6 +291,286 @@ class FakeWasmUtxo {
   const flaky = mk(async () => { if (++n < 3) throw new Error("rpc down"); return { networkId: "mainnet" }; });
   await outcome(flaky);
   check("network is re-asked after a failed detection", (await outcome(flaky)) === "mainnet", `${n} asks`);
+}
+
+// 13. The real tool handlers, registered against a stand-in server and a
+//     stand-in node client. This is the wiring: that the handlers actually
+//     CALL the checks tested one by one above.
+{
+  const register = (client) => {
+    const handlers = {};
+    registerTools({ registerTool: (name, _def, handler) => { handlers[name] = handler; } }, client);
+    return handlers;
+  };
+  const run = async (handler, args) => {
+    try {
+      const r = await handler(args);
+      return { threw: null, isError: r.isError === true, text: r.content?.[0]?.text ?? "" };
+    } catch (e) { return { threw: e.message, isError: true, text: "" }; }
+  };
+  const refusal = (r) => r.threw ?? r.text;
+
+  // (a) address on another network: refused before the node is asked for
+  //     any balance or UTXO.
+  for (const [nodeNet, addr, label] of [
+    ["mainnet", TN_ADDR, "testnet address on a mainnet node"],
+    ["testnet-10", MAIN_ADDR, "mainnet address on a testnet-10 node"],
+    ["testnet-10", DEV_ADDR, "devnet address on a testnet-10 node"],
+  ]) {
+    const requests = [];
+    const client = {
+      getNodeNetworkId: async () => nodeNet,
+      request: async (m) => { requests.push(m); return {}; },
+      requestRaw: async (m) => { requests.push(m); return { entries: [] }; },
+    };
+    const h = register(client);
+    const bal = await run(h.kaspa_get_balance, { address: addr });
+    const utx = await run(h.kaspa_get_utxos, { addresses: [addr], limit: 100 });
+    check(
+      `tools: ${label} is refused by balance and UTXO tools, node not queried`,
+      bal.isError && utx.isError && /but the node is on/.test(refusal(bal)) && /but the node is on/.test(refusal(utx)) &&
+        requests.length === 0,
+      `requests=${requests.length} ${refusal(bal).slice(0, 70)}`,
+    );
+  }
+
+  // (b) node's network unknown: refused, not answered unchecked.
+  {
+    const requests = [];
+    const client = {
+      getNodeNetworkId: async () => { throw new Error("the node did not report which network it is on"); },
+      request: async (m) => { requests.push(m); return {}; },
+      requestRaw: async (m) => { requests.push(m); return { entries: [] }; },
+    };
+    const h = register(client);
+    const bal = await run(h.kaspa_get_balance, { address: TN_ADDR });
+    const utx = await run(h.kaspa_get_utxos, { addresses: [TN_ADDR], limit: 100 });
+    check(
+      "tools: with the node's network unknown, balance and UTXO queries are refused",
+      bal.isError && utx.isError && /did not report which network/.test(refusal(bal)) &&
+        /did not report which network/.test(refusal(utx)) && requests.length === 0,
+      `requests=${requests.length}`,
+    );
+  }
+
+  // (c) matching network: the query goes through.
+  {
+    const requests = [];
+    const client = {
+      getNodeNetworkId: async () => "testnet-10",
+      request: async (m) => { requests.push(m); return { balance: 14592800 }; },
+      requestRaw: async (m) => { requests.push(m); return { entries: [] }; },
+    };
+    const h = register(client);
+    const bal = await run(h.kaspa_get_balance, { address: TN_ADDR });
+    check("tools: an address on the node's network is answered",
+      !bal.isError && requests.length === 1 && /0\.14592800/.test(bal.text), bal.text.replace(/\s+/g, " ").slice(0, 90));
+  }
+
+  // (d) block search. One unreadable block is skipped; a node that stops
+  //     answering ends the search with an error — never "not found".
+  {
+    const TX = "ab".repeat(32);
+    const hashes = Array.from({ length: 6 }, (_, i) => String(i + 1).repeat(64).slice(0, 64));
+    const chain = (failing) => ({
+      getNodeNetworkId: async () => "testnet-10",
+      request: async (method, params) => {
+        if (method === "getBlockDagInfo") return { tipHashes: [hashes[0]] };
+        const i = hashes.indexOf(params.hash);
+        if (failing(i)) throw new Error("RPC Server (remote error) -> WebSocket -> WebSocket is not connected");
+        return {
+          block: {
+            header: { daaScore: 1, timestamp: 1, parentsByLevel: [i + 1 < hashes.length ? [hashes[i + 1]] : []] },
+            verboseData: { transactionIds: [], isChainBlock: true },
+            transactions: [],
+          },
+        };
+      },
+    });
+    const search = (client) => run(register(client).kaspa_search_blocks_for_transaction, { transactionId: TX, maxBlocks: 50 });
+
+    const healthy = await search(chain(() => false));
+    const healthyData = JSON.parse(healthy.text);
+    check("block search: all blocks readable → not found, with the true count",
+      !healthy.isError && healthyData.found === false && healthyData.blocksSearched === 6 && healthyData.blocksUnreadable === undefined,
+      `searched=${healthyData.blocksSearched}`);
+
+    const dead = await search(chain(() => true));
+    check("block search: node not answering → error, never 'not found'",
+      dead.isError && /search incomplete/.test(refusal(dead)) && /not a "not found" result/.test(refusal(dead)) &&
+        !/"found": false/.test(dead.text),
+      refusal(dead).slice(0, 90));
+
+    // Readable at first, then one block the node will not return. On a
+    // single-parent chain that ends the walk: everything behind that block
+    // is unreached, so this must be an error too, with honest counts.
+    const partial = await search(chain((i) => i === 2));
+    check("block search: one unreadable block → 'incomplete' error with the counts, not 'not found'",
+      partial.isError && /search incomplete/.test(refusal(partial)) &&
+        /did not return 1 of the blocks/.test(refusal(partial)) && /2 block\(s\) were read/.test(refusal(partial)) &&
+        !/"found": false/.test(partial.text),
+      refusal(partial).slice(0, 110));
+
+    // The transaction is found before the bad block is reached → found.
+    {
+      const client = chain((i) => i === 4);
+      const inner = client.request;
+      client.request = async (method, params) => {
+        const r = await inner(method, params);
+        if (method === "getBlock" && params.hash === hashes[1]) {
+          r.block.verboseData.transactionIds = [TX];
+          r.block.transactions = [{ verboseData: { transactionId: TX } }];
+        }
+        return r;
+      };
+      const found = await search(client);
+      const data = found.isError ? {} : JSON.parse(found.text);
+      check("block search: found in a readable block → found, with where",
+        data.found === true && data.blockHash === hashes[1] && data.blocksSearched === 2);
+    }
+
+    // A tip with many parents, none of which the node returns: stop after
+    // three failures in a row instead of asking for every one of them.
+    {
+      const tip = "f".repeat(64);
+      const parents = Array.from({ length: 8 }, (_, i) => String(i + 1).repeat(64).slice(0, 64));
+      const asked = [];
+      const client = {
+        getNodeNetworkId: async () => "testnet-10",
+        request: async (method, params) => {
+          if (method === "getBlockDagInfo") return { tipHashes: [tip] };
+          asked.push(params.hash);
+          if (params.hash !== tip) throw new Error("RPC Server (remote error) -> WebSocket -> WebSocket is not connected");
+          return { block: { header: { daaScore: 1, timestamp: 1, parentsByLevel: [parents] }, verboseData: { transactionIds: [] }, transactions: [] } };
+        },
+      };
+      const r = await search(client);
+      check("block search: three unreadable blocks in a row → stops asking and reports an error",
+        r.isError && /3 in a row, so the search stopped/.test(refusal(r)) && /1 block\(s\) were read/.test(refusal(r)) &&
+          asked.length === 4,                                 // the tip + three parents, not all eight
+        `asked for ${asked.length} blocks`);
+    }
+
+    // A reply with no block in it is "unreadable", not "read and empty".
+    {
+      const client = chain(() => false);
+      const inner = client.request;
+      client.request = async (method, params) => (method === "getBlock" && params.hash === hashes[1] ? {} : inner(method, params));
+      const r = await search(client);
+      check("block search: a reply without a block counts as unreadable",
+        r.isError && /search incomplete/.test(refusal(r)) && /1 block\(s\) were read/.test(refusal(r)), refusal(r).slice(0, 90));
+    }
+  }
+}
+
+// 15. The vendored kaspa-wasm files are byte-for-byte the ones recorded in
+//     PROVENANCE.md. This library handles the keys; an edit to any of its
+//     files, or a swapped binary, must not pass unnoticed.
+{
+  const { readFileSync } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const dir = new URL("./vendor/kaspa-wasm/", import.meta.url);
+  const note = readFileSync(new URL("PROVENANCE.md", dir), "utf8");
+  const recorded = [...note.matchAll(/^\s*\|\s*`([^`]+)`\s*\|\s*`([0-9a-f]{64})`\s*\|/gm)].map((m) => [m[1], m[2]]);
+  const wrong = recorded.filter(([file, hash]) =>
+    createHash("sha256").update(readFileSync(new URL(file, dir))).digest("hex") !== hash);
+  const names = recorded.map(([f]) => f);
+  // Every file in the directory must be in the table (the note itself
+  // aside), so a file added next to the library cannot go unrecorded.
+  const { readdirSync } = await import("node:fs");
+  const present = readdirSync(dir).filter((f) => f !== "PROVENANCE.md").sort();
+  const unrecorded = present.filter((f) => !names.includes(f));
+  const missing = names.filter((f) => !present.includes(f));
+  check(
+    "vendored kaspa-wasm: every file is in PROVENANCE.md and matches its recorded hash",
+    wrong.length === 0 && unrecorded.length === 0 && missing.length === 0 &&
+      ["kaspa_bg.wasm", "kaspa.js", "kaspa.d.ts", "kaspa_bg.wasm.d.ts", "package.json"].every((f) => names.includes(f)),
+    wrong.length ? `MISMATCH: ${wrong.map(([f]) => f).join(", ")}`
+      : unrecorded.length ? `NOT RECORDED: ${unrecorded.join(", ")}`
+      : missing.length ? `RECORDED BUT ABSENT: ${missing.join(", ")}` : `${recorded.length} files`,
+  );
+}
+
+// 14. isConnected() reflects the live socket, not "connected once".
+{
+  const c = new KaspaWrpcClient({ endpoint: "ws://127.0.0.1:1" });
+  c.connected = true;
+  c.rpc = { isConnected: false };
+  const dropped = c.isConnected();
+  c.rpc = { isConnected: true };
+  const up = c.isConnected();
+  c.connected = false;
+  const never = c.isConnected();
+  check("client: isConnected() is false once the socket has dropped", dropped === false && up === true && never === false);
+}
+
+// 16. A connect that times out leaves the client usable: the next call tries
+//     again and fails the same clean way, rather than hanging or throwing
+//     something else. Run in a child process, because the wasm client keeps
+//     trying in the background after a timeout (see connect() in
+//     kaspa-client.ts for why that attempt is not cancelled) and would hold
+//     this suite open. Recovery once a node is back was checked by hand on
+//     loopback (2026-12-24): after one timed-out connect the next call
+//     works, after three it works on the second call. A hermetic suite has
+//     no node to bring back.
+{
+  const { spawnSync } = await import("node:child_process");
+  const { hermeticEnv } = await import("./hermetic-env.mjs");
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    await import("./dist/services/setup.js");
+    const { KaspaWrpcClient } = await import("./dist/services/kaspa-client.js");
+    const c = new KaspaWrpcClient({ endpoint: "ws://127.0.0.1:1", connectTimeoutMs: 300 });
+    const out = [];
+    for (let i = 0; i < 3; i++) {
+      const t0 = Date.now();
+      try { await c.connect(); out.push("connected"); } catch (e) { out.push(e.message + " @" + (Date.now() - t0)); }
+    }
+    console.log(JSON.stringify({ out, connected: c.isConnected() }));
+    process.exit(0);
+  `], { env: hermeticEnv(), encoding: "utf8", timeout: 20_000 });
+  let r = { out: [] };
+  try { r = JSON.parse(child.stdout.trim().split("\n").pop()); } catch { /* reported below */ }
+  check("client: a connect that timed out can be tried again, with the same clean error each time",
+    child.status === 0 && r.out.length === 3 && r.connected === false &&
+      r.out.every((m) => /timed out after 300ms @\d+$/.test(m) && Number(m.split("@")[1]) < 2000),
+    `exit=${child.status} ${r.out.map((m) => m.slice(-24)).join(" | ")}`);
+}
+
+// 17. A node port that accepts the connection and then says nothing. Closing
+//     a socket in that state kills the process (the ws library raises an
+//     "error" event nothing listens for), so neither a timed-out connect nor
+//     disconnect() may close it, and repeated connects must wait on the one
+//     attempt instead of starting more. A refusing port cannot show this.
+{
+  const { spawnSync } = await import("node:child_process");
+  const { hermeticEnv } = await import("./hermetic-env.mjs");
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import net from "node:net";
+    await import("./dist/services/setup.js");
+    const { KaspaWrpcClient } = await import("./dist/services/kaspa-client.js");
+    const held = [];
+    const silent = net.createServer((s) => { held.push(s); s.on("error", () => {}); });
+    await new Promise((r) => silent.listen(0, "127.0.0.1", r));
+    const c = new KaspaWrpcClient({ endpoint: "ws://127.0.0.1:" + silent.address().port, connectTimeoutMs: 300 });
+    let attempts = 0;
+    const real = c.rpc.connect.bind(c.rpc);
+    c.rpc.connect = (o) => { attempts++; return real(o); };
+    const out = [];
+    for (let i = 0; i < 3; i++) {
+      try { await c.connect(); out.push("connected"); } catch (e) { out.push(e.message); }
+    }
+    await c.disconnect();
+    await new Promise((r) => setTimeout(r, 700));   // a crash would arrive on a later tick
+    console.log(JSON.stringify({ out, attempts, accepted: held.length }));
+    process.exit(0);
+  `], { env: hermeticEnv(), encoding: "utf8", timeout: 20_000 });
+  let r = { out: [] };
+  try { r = JSON.parse(child.stdout.trim().split("\n").pop()); } catch { /* reported below */ }
+  const crash = (child.stderr || "").split("\n").find((l) => /^Error|Unhandled/.test(l)) ?? "";
+  check("client: a silent node port → clean timeouts, one connect attempt, no crash on disconnect",
+    child.status === 0 && r.out.length === 3 && r.out.every((m) => /timed out after 300ms$/.test(m)) &&
+      r.attempts === 1 && r.accepted >= 1,
+    `exit=${child.status} attempts=${r.attempts} accepted=${r.accepted} ${crash.slice(0, 80)}`);
 }
 
 const failed = results.filter((r) => !r.ok);

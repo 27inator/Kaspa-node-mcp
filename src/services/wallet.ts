@@ -31,8 +31,10 @@ const NETWORK_ID_RE = /^(mainnet|testnet-\d{1,4}|devnet|simnet)$/;
 /** Used only when KASPA_NETWORK is unset and no node has reported its network. */
 export const FALLBACK_NETWORK: NetworkTypeName = "testnet-10";
 
-export function isSupportedNetwork(value: string): value is NetworkTypeName {
-  return NETWORK_ID_RE.test(value);
+export function isSupportedNetwork(value: unknown): value is NetworkTypeName {
+  // The type check matters: a regex test coerces, so ["mainnet"] would pass
+  // it and then slip past every strict === "mainnet" comparison.
+  return typeof value === "string" && NETWORK_ID_RE.test(value);
 }
 
 function getNetworkType(network: NetworkTypeName): kaspa.NetworkType {

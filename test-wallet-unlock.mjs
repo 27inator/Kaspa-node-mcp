@@ -12,9 +12,10 @@
  *   5. kaspa_load_wallet is no longer registered as a tool.
  */
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { hermeticEnv, startServer } from "./hermetic-env.mjs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 
@@ -34,7 +35,8 @@ function check(name, ok, detail = "") {
 {
   const { promptPassword, isTtyAvailable } = await import("./dist/services/tty.js");
   if (!isTtyAvailable()) {
-    check("tty.ts: async timeout fires", true, "skipped (no /dev/tty in this env)");
+    // Reported as a skip, not counted as a pass: nothing was tested.
+    console.log("- skipped: tty.ts async timeout (no /dev/tty in this environment)");
   } else {
     let evLoopTickedDuringPrompt = false;
     const tickInterval = setInterval(() => { evLoopTickedDuringPrompt = true; }, 100);
@@ -67,7 +69,7 @@ const KNOWN_MNEMONIC =
 
 // Write the encrypted wallet under TMP_HOME/.kaspa-mcp/wallet.enc.
 {
-  const env = { ...process.env, HOME: TMP_HOME };
+  const env = hermeticEnv({ HOME: TMP_HOME });
   const result = spawn("node", [
     "--input-type=module",
     "-e",
@@ -89,44 +91,53 @@ const KNOWN_MNEMONIC =
   }
 }
 
+/** A fresh temp HOME holding a wallet file labelled with `network`. */
+function makeWalletHome(network) {
+  const home = mkdtempSync(join(tmpdir(), "kaspa-mcp-test-"));
+  const r = spawnSync(process.execPath, [
+    "--input-type=module",
+    "-e",
+    `
+    const { saveEncryptedWallet } = await import("./dist/services/wallet-store.js");
+    saveEncryptedWallet(${JSON.stringify(KNOWN_MNEMONIC)}, ${JSON.stringify(KNOWN_PASSWORD)}, ${JSON.stringify(network)}, 0);
+    `,
+  ], { env: hermeticEnv({ HOME: home }), encoding: "utf8" });
+  if (r.status !== 0 || !existsSync(join(home, ".kaspa-mcp", "wallet.enc"))) {
+    throw new Error(`failed to create a ${network} test wallet: ${r.stderr}`);
+  }
+  return home;
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Helper: spawn a server with the temp HOME and wait for it to bind.
 // ──────────────────────────────────────────────────────────────────────
-async function spawnServer(extraEnv) {
-  const env = {
-    ...process.env,
-    HOME: TMP_HOME,
+async function spawnServer(extraEnv, home = TMP_HOME) {
+  // hermeticEnv drops every inherited KASPA_* variable (so the wallet must
+  // come from the encrypted file, and a KASPA_NETWORK in the developer's
+  // shell cannot change which network it lands on).
+  const env = hermeticEnv({
+    HOME: home,
     KASPA_ENABLE_HTTP: "1",
     KASPA_MCP_TOKEN: TOKEN,
-    KASPA_ENDPOINT: "ws://127.0.0.1:1",
     PORT: String(PORT),
     // Bound the TTY prompt so a developer running this from a real terminal
     // doesn't wait 60s after a wrong-password test before the prompt times
     // out. CI sandboxes have no /dev/tty so this is a no-op there.
     KASPA_WALLET_UNLOCK_TIMEOUT_MS: "300",
     ...extraEnv,
-  };
-  // Don't inherit any KASPA_MNEMONIC / KASPA_PRIVATE_KEY so the wallet must
-  // come from the encrypted file path.
-  delete env.KASPA_MNEMONIC;
-  delete env.KASPA_PRIVATE_KEY;
+  });
 
-  const proc = spawn("node", ["dist/index.js"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  const proc = startServer(env);
   let stderr = "";
   proc.stderr.on("data", (b) => (stderr += b.toString()));
 
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    try {
-      const r = await fetch(`${BASE}/health`, {
-        headers: { authorization: `Bearer ${TOKEN}` },
-      });
-      if (r.status === 200 || r.status === 503) return { proc, stderrRef: () => stderr };
-    } catch {}
-    await sleep(100);
+  try {
+    await proc.listening; // this child, not a leftover server on the port
+  } catch (e) {
+    proc.kill("SIGTERM");
+    throw new Error(`server did not bind: ${e.message}`);
   }
-  proc.kill("SIGTERM");
-  throw new Error(`server did not bind\nstderr:\n${stderr}`);
+  return { proc, stderrRef: () => stderr };
 }
 
 async function callToolsList(proc_unused, stderrRef_unused) {
@@ -214,6 +225,98 @@ try {
       ok,
       `health=${r.status} elapsed=${elapsed}ms idxEnv=${idxEnv} idxTty=${idxTty}`
     );
+    check(
+      "no KASPA_NETWORK: the wallet takes the network recorded in the file",
+      /Wallet unlocked via KASPA_WALLET_PASSWORD env: kaspatest:\S+ \(testnet-12\)/.test(log) &&
+        !log.includes("because KASPA_NETWORK is set"),
+      (log.split("\n").find((l) => l.includes("Wallet unlocked")) ?? "no unlock line").slice(0, 120),
+    );
+  }
+
+  // ────────────────────────────────────────────────────────────────────
+  // KASPA_NETWORK overrides the network recorded in the file. The keys are
+  // the same on every network; the file only remembers where the wallet was
+  // created. (Before this, a file made for testnet-12 could never send
+  // through a testnet-10 node, whatever KASPA_NETWORK said.)
+  // ────────────────────────────────────────────────────────────────────
+  const unlockLog = async (extraEnv, home) => {
+    const { proc, stderrRef } = await spawnServer(
+      { KASPA_ENABLE_SIGNING: "1", KASPA_WALLET_PASSWORD: KNOWN_PASSWORD, ...extraEnv },
+      home,
+    );
+    await sleep(800);
+    proc.kill("SIGTERM");
+    await sleep(250);
+    return stderrRef();
+  };
+  const line = (log, needle) => (log.split("\n").find((l) => l.includes(needle)) ?? `no line with "${needle}"`).slice(0, 150);
+
+  {
+    const log = await unlockLog({ KASPA_NETWORK: "testnet-10" });
+    check(
+      "KASPA_NETWORK=testnet-10 overrides a file made for testnet-12",
+      log.includes('Wallet file was created for "testnet-12"; using "testnet-10" because KASPA_NETWORK is set') &&
+        /Wallet unlocked via KASPA_WALLET_PASSWORD env: kaspatest:\S+ \(testnet-10\)/.test(log),
+      line(log, "Wallet unlocked"),
+    );
+  }
+  {
+    // Explicit mainnet is the one way onto mainnet, for a file wallet too.
+    const log = await unlockLog({ KASPA_NETWORK: "mainnet" });
+    check(
+      "KASPA_NETWORK=mainnet puts a file wallet on mainnet (explicit opt-in)",
+      /Wallet unlocked via KASPA_WALLET_PASSWORD env: kaspa:\S+ \(mainnet\)/.test(log),
+      line(log, "Wallet unlocked"),
+    );
+  }
+  {
+    // A file that says mainnet is not enough on its own.
+    const home = makeWalletHome("mainnet");
+    try {
+      const refused = await unlockLog({}, home);
+      check(
+        "a file labelled mainnet is NOT activated without KASPA_NETWORK=mainnet",
+        refused.includes("Wallet file decrypted but was NOT activated") &&
+          refused.includes("KASPA_NETWORK=mainnet") &&
+          !refused.includes("Wallet unlocked"),
+        line(refused, "NOT activated"),
+      );
+      const moved = await unlockLog({ KASPA_NETWORK: "testnet-10" }, home);
+      check(
+        "the same file with KASPA_NETWORK=testnet-10 becomes a testnet-10 wallet",
+        /Wallet unlocked via KASPA_WALLET_PASSWORD env: kaspatest:\S+ \(testnet-10\)/.test(moved),
+        line(moved, "Wallet unlocked"),
+      );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+  {
+    // The network field sits outside the encrypted part of the file, so it
+    // can be edited by hand. Nonsense there must not produce an active wallet.
+    const home = makeWalletHome("testnet-12");
+    try {
+      const path = join(home, ".kaspa-mcp", "wallet.enc");
+      for (const [label, edit] of [
+        ["an unknown network", (d) => { d.network = "bogusnet"; }],
+        ["a negative account index", (d) => { d.accountIndex = -1; }],
+        ["a non-integer account index", (d) => { d.accountIndex = "0; drop"; }],
+      ]) {
+        const original = readFileSync(path, "utf8");
+        const data = JSON.parse(original);
+        edit(data);
+        writeFileSync(path, JSON.stringify(data));
+        const log = await unlockLog({}, home);
+        writeFileSync(path, original);
+        check(
+          `a file with ${label} is NOT activated`,
+          log.includes("Wallet file decrypted but was NOT activated") && !log.includes("Wallet unlocked"),
+          line(log, "NOT activated"),
+        );
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   }
 
   // ────────────────────────────────────────────────────────────────────
@@ -250,29 +353,17 @@ try {
     // Use a different port — previous tests' kills may not have released
     // PORT in time for a fresh listen() to succeed cleanly.
     const localBase = `http://127.0.0.1:${PORT + 1}`;
-    const env = {
-      ...process.env,
+    const env = hermeticEnv({
       HOME: TMP_HOME,
       KASPA_ENABLE_HTTP: "1",
       KASPA_MCP_TOKEN: TOKEN,
-      KASPA_ENDPOINT: "ws://127.0.0.1:1",
       PORT: String(PORT + 1),
-    };
-    delete env.KASPA_MNEMONIC;
-    delete env.KASPA_PRIVATE_KEY;
-    const proc = spawn("node", ["dist/index.js"], { env, stdio: ["ignore", "ignore", "pipe"] });
+    });
+    const proc = startServer(env);
     let stderr = "";
     proc.stderr.on("data", (b) => (stderr += b.toString()));
 
-    // Wait for bind
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      try {
-        const r = await fetch(`${localBase}/health`, { headers: { authorization: `Bearer ${TOKEN}` } });
-        if (r.status === 200 || r.status === 503) break;
-      } catch {}
-      await sleep(100);
-    }
+    await proc.listening;
 
     await fetch(`${localBase}/mcp`, {
       method: "POST",
@@ -321,6 +412,27 @@ try {
   }
 } finally {
   rmSync(TMP_HOME, { recursive: true, force: true });
+}
+
+// At shutdown the server stops waiting prompts and starts no new ones
+// (stopActivePrompts). The second half needs no terminal. It runs in a
+// child process because the switch cannot be turned back.
+{
+  const { spawnSync } = await import("node:child_process");
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    const tty = await import("./dist/services/tty.js");
+    tty.stopActivePrompts();
+    const out = [];
+    for (const ask of [() => tty.promptPassword("pw: ", { timeoutMs: 500 }), () => tty.promptLine("line: ", { timeoutMs: 500 })]) {
+      try { await ask(); out.push("answered"); } catch (e) { out.push(e.constructor.name); }
+    }
+    console.log(JSON.stringify(out));
+  `], { env: hermeticEnv(), encoding: "utf8", timeout: 15_000 });
+  let out = [];
+  try { out = JSON.parse(child.stdout.trim().split("\n").pop()); } catch { /* reported below */ }
+  check("tty.ts: once shutdown has begun, no new prompt is started",
+    child.status === 0 && out.length === 2 && out.every((n) => n === "PromptAbortedError"),
+    `exit=${child.status} ${out.join(",")}`);
 }
 
 const failed = results.filter((r) => !r.ok);

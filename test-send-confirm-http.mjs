@@ -16,6 +16,7 @@
  */
 
 import { spawn } from "node:child_process";
+import { hermeticEnv, startServer } from "./hermetic-env.mjs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { request as httpRequest } from "node:http";
 
@@ -51,11 +52,13 @@ const BASE = `http://127.0.0.1:${PORT}`;
 const RECIPIENT =
   "kaspatest:qqd6e65yefepe9wk0m9vuxdufxd80sphy67gwwd0vdaumzdt4tc9ssxd5s7gn";
 
-const env = {
-  ...process.env,
+// Temp HOME (the mock send/confirm records must not land in the real audit
+// log) and no controlling terminal: HTTP callers get the terminal approval
+// channel, so from a real terminal this server would otherwise stop and wait
+// a minute for someone to type APPROVE.
+const env = hermeticEnv({
   KASPA_ENABLE_HTTP: "1",
   KASPA_MCP_TOKEN: TOKEN,
-  KASPA_ENDPOINT: "ws://127.0.0.1:1",
   PORT: String(PORT),
   KASPA_ENABLE_SIGNING: "1",
   KASPA_TEST_MOCK_TXSERVICE: "1",
@@ -68,36 +71,16 @@ const env = {
   KASPA_HTTP_RATE_REFILL_PER_SEC: "10000",
   KASPA_SIGNING_RATE_CAPACITY: "10000",
   KASPA_SIGNING_RATE_REFILL_PER_SEC: "10000",
-};
-delete env.KASPA_WALLET_PASSWORD;
-delete env.KASPA_PRIVATE_KEY;
+});
 
-const server = spawn("node", ["dist/index.js"], { env, stdio: ["ignore", "ignore", "pipe"] });
+const server = startServer(env);
 let stderr = "";
 server.stderr.on("data", (b) => (stderr += b.toString()));
 
 async function waitForListener() {
-  const deadline = Date.now() + 8000;
-  let lastErr = "";
-  let lastStatus = -1;
-  while (Date.now() < deadline) {
-    try {
-      const r = await rawRequest({
-        path: "/health",
-        port: PORT,
-        headers: { authorization: `Bearer ${TOKEN}` },
-      });
-      lastStatus = r.status;
-      if (r.status === 200 || r.status === 503) return;
-    } catch (e) {
-      lastErr = e?.message ?? String(e);
-    }
-    await sleep(120);
-  }
-  throw new Error(
-    `server didn't bind. lastStatus=${lastStatus} lastErr=${lastErr}\n` +
-      `stderr:\n${stderr}`
-  );
+  // Ready means THIS child said it is listening. A reply on the port is not
+  // enough: a server left over from an earlier run would reply as well.
+  await server.listening;
 }
 
 /**
@@ -190,27 +173,32 @@ try {
   if (!tokenOk) throw new Error("can't continue without a token");
 
   // ── HTTP REQUEST 2: kaspa_confirm_send_transaction(token) ──
-  // The client doesn't declare elicitation capability and there's no /dev/tty
-  // available in this test process, so the resolver falls through to
-  // "no_channel". That's the CORRECT outcome here: we want to prove the
-  // map lookup succeeded across the McpServer boundary, NOT that we
-  // happen to have a working approval channel in this sandbox.
+  // In HTTP mode the server never asks the client to approve, and the
+  // server under test has no terminal (startServer gives it none), so the
+  // resolver ends at "no_channel". That is the outcome to prove here: the
+  // token was found across the McpServer boundary, and an HTTP caller could
+  // not get the send approved by itself.
   const body2 = await callTool("kaspa_confirm_send_transaction", {
     confirm_token: r1.confirm_token,
   });
   const r2 = extractToolJson(body2);
+  // The token was found (so the pending map is shared across requests) and
+  // the send was NOT approved: an HTTP caller has no way to answer the
+  // approval itself, and this server has no terminal. Exactly "no_channel"
+  // — a reply that fails to parse, or any kind of success, fails this check.
   const lookupOk =
-    typeof r2 === "object" &&
-    // Either we got "no_channel" (token was found, approval failed) — the
-    // happy proof of cross-request lookup — OR we got "submitted" if the
-    // channel somehow worked. Both prove the token was visible to the
-    // second McpServer. What we MUST NOT see is "unknown, expired, or
-    // already used".
-    !(r2?.error ?? "").includes("unknown, expired, or already used");
+    r2 !== null && typeof r2 === "object" &&
+    r2.reason === "no_channel" &&
+    r2.error === "transaction not approved: no_channel";
   check(
-    "request 2: token from request 1's McpServer is visible to request 2's McpServer",
+    "request 2: token visible across requests; HTTP caller cannot get the send approved",
     lookupOk,
-    `reason=${r2?.reason ?? r2?.status ?? "?"} error=${(r2?.error ?? "").slice(0, 80)}`,
+    `reason=${r2?.reason ?? "?"} status=${r2?.status ?? "-"} error=${(r2?.error ?? "").slice(0, 80)}`,
+  );
+  check(
+    "request 2: nothing was submitted",
+    r2 !== null && r2?.status === undefined && r2?.txId === undefined,
+    `status=${r2?.status ?? "-"} txId=${r2?.txId ?? "-"}`,
   );
 
   // ── HTTP REQUEST 3: replay same token → must be already-used ──
@@ -222,8 +210,8 @@ try {
   });
   const r3 = extractToolJson(body3);
   const replayOk =
-    typeof r3 === "object" &&
-    (r3?.error ?? "").includes("unknown, expired, or already used");
+    r3 !== null && typeof r3 === "object" &&
+    r3.error === "confirm_token unknown, expired, or already used";
   check(
     "request 3: replaying the consumed token returns generic-error",
     replayOk,

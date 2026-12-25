@@ -18,6 +18,7 @@
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { request as httpRequest } from "node:http";
+import { hermeticEnv, startServer } from "./hermetic-env.mjs";
 
 /**
  * Low-level HTTP request that honors arbitrary Host headers (fetch() rewrites
@@ -48,28 +49,20 @@ const PORT = 4137;
 const TOKEN = "x".repeat(40); // valid: ascii, >=32 chars
 const BASE = `http://127.0.0.1:${PORT}`;
 
-const env = {
-  ...process.env,
+const env = hermeticEnv({
   KASPA_ENABLE_HTTP: "1",
   KASPA_MCP_TOKEN: TOKEN,
-  KASPA_ENDPOINT: "ws://127.0.0.1:1", // guaranteed-fail port
   PORT: String(PORT),
-};
+});
 
-const server = spawn("node", ["dist/index.js"], { env, stdio: ["ignore", "ignore", "pipe"] });
+const server = startServer(env);
 let stderr = "";
 server.stderr.on("data", (b) => { stderr += b.toString(); });
 
-async function waitForListener(timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const r = await fetch(`${BASE}/health`, { headers: { host: `127.0.0.1:${PORT}` } });
-      if (r.status === 401 || r.status === 403 || r.status === 503 || r.status === 200) return;
-    } catch {}
-    await sleep(100);
-  }
-  throw new Error(`server did not start within ${timeoutMs}ms\nstderr:\n${stderr}`);
+async function waitForListener() {
+  // Ready means THIS child said it is listening. A reply on the port is not
+  // enough: a server left over from an earlier run would reply as well.
+  await server.listening;
 }
 
 const results = [];
@@ -145,7 +138,78 @@ try {
       body: JSON.stringify({ blob: big }),
     });
     // express.json with a limit returns 413 on oversize.
+    const text = await r.text();
     check("/mcp oversized body → 413", r.status === 413, `got ${r.status}`);
+    // The refusal must not hand back a stack trace with file paths.
+    check(
+      "/mcp oversized body: plain JSON error, no stack trace",
+      text === JSON.stringify({ error: "request body too large" }) && !/node_modules|\bat \w/.test(text),
+      text.slice(0, 80),
+    );
+  }
+
+  // 6b. Malformed JSON → 400, again without a stack trace.
+  {
+    const r = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: "{ this is not json",
+    });
+    const text = await r.text();
+    check(
+      "/mcp malformed JSON → 400 with a plain error, no stack trace",
+      r.status === 400 && text === JSON.stringify({ error: "bad request" }),
+      `got ${r.status} ${text.slice(0, 80)}`,
+    );
+  }
+
+  // 6c. The size cap only works for bodies the JSON parser reads. A
+  //     look-alike content type would skip the parser and reach the MCP
+  //     transport, which reads the whole body with no limit. Such requests
+  //     must be turned away — including a large one.
+  {
+    const big = JSON.stringify({ blob: "x".repeat(300_000) });
+    const statuses = [];
+    for (const ct of ["application/json-seq", "text/plain", "application/x-www-form-urlencoded"]) {
+      const r = await fetch(`${BASE}/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": ct },
+        body: big,
+      });
+      statuses.push(r.status);
+      await r.text();
+    }
+    check(
+      "/mcp with a non-JSON content type → 415 (size cap cannot be sidestepped)",
+      statuses.every((s) => s === 415),
+      `statuses=${statuses.join(",")}`,
+    );
+  }
+
+  // 6d. The edges of that rule: JSON with a charset parameter is still
+  //     JSON, and a POST that names no content type at all is not.
+  {
+    const withCharset = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        "content-type": "application/json; charset=utf-8",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const listed = await withCharset.text();
+    const none = await fetch(`${BASE}/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}` },
+      body: new Uint8Array(Buffer.from("{}")),   // bytes: fetch adds no content type of its own
+    });
+    await none.text();
+    check(
+      "/mcp: 'application/json; charset=utf-8' is served, a POST with no content type → 415",
+      withCharset.status === 200 && /kaspa_get_info/.test(listed) && none.status === 415,
+      `charset=${withCharset.status} none=${none.status}`,
+    );
   }
 
   // 7. POST /mcp without bearer → 401 (auth runs before json parser)
@@ -225,6 +289,27 @@ try {
       "3x concurrent initialize → all succeed (no singleton race)",
       allOk,
       `statuses=${[a, b, c].map((r) => r.status).join(",")}`
+    );
+  }
+
+  // A second server on the SAME port must fail loudly and exit. If it
+  // logged "bound" and carried on, the client would be sending its bearer
+  // token to whichever process really owns the port.
+  {
+    const second = startServer(hermeticEnv({
+      KASPA_ENABLE_HTTP: "1", KASPA_MCP_TOKEN: TOKEN, PORT: String(PORT),
+    }));
+    let err2 = "";
+    second.stderr.on("data", (b) => { err2 += b.toString(); });
+    const code = await Promise.race([
+      new Promise((resolve) => second.on("exit", (c) => resolve(c))),
+      sleep(6000).then(() => "still running"),
+    ]);
+    if (code === "still running") second.kill("SIGKILL");
+    check(
+      "port already in use → server exits non-zero and never claims to be bound",
+      code === 1 && /Could not bind 127\.0\.0\.1:\d+/.test(err2) && !/HTTP MCP server bound/.test(err2),
+      `exit=${code} stderr=${err2.split("\n").filter((l) => /bind|bound/i.test(l)).join(" | ").slice(0, 140)}`,
     );
   }
 } finally {

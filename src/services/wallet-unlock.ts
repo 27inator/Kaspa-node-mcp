@@ -40,8 +40,9 @@ import {
   isWalletConfigured,
   setWalletInstance,
   assertMainnetAllowed,
+  isSupportedNetwork,
+  SUPPORTED_NETWORKS_HINT,
   KaspaWallet,
-  type NetworkTypeName,
 } from "./wallet.js";
 import {
   promptPassword,
@@ -144,42 +145,69 @@ export async function tryStartupUnlock(): Promise<void> {
 
 /**
  * Returns true when the password decrypted the file, i.e. the unlock flow is
- * finished and no further prompt is needed. That includes the case where the
- * wallet is on mainnet without KASPA_NETWORK=mainnet: the file decrypts, but
- * the wallet is NOT activated.
+ * finished and no further prompt is needed. That includes every case where
+ * the file decrypts but the wallet is deliberately NOT activated (mainnet
+ * without KASPA_NETWORK=mainnet, an unusable network or account index).
+ *
+ * Network: the keys in the file work on every network; the file only
+ * remembers which one the wallet was created for. An explicit KASPA_NETWORK
+ * overrides that label, exactly as it does for a wallet from env keys.
  */
 async function tryDecrypt(password: string, source: string): Promise<boolean> {
+  let loaded: ReturnType<typeof loadEncryptedWallet>;
   try {
-    const { mnemonic, network, accountIndex } = loadEncryptedWallet(password);
-    try {
-      assertMainnetAllowed(network);
-    } catch (e) {
-      console.error(
-        `[kaspa-mcp] Wallet file is on mainnet and was NOT activated. ` +
-          `${e instanceof Error ? e.message : String(e)}`
-      );
-      return true;
-    }
-    const wallet = KaspaWallet.fromMnemonic(
-      mnemonic,
-      network as NetworkTypeName,
-      accountIndex
-    );
-    setWalletInstance(wallet);
-    console.error(
-      `[kaspa-mcp] Wallet unlocked via ${source}: ${wallet.getAddress()} ` +
-        `(${wallet.getNetworkId()})`
-    );
-    audit("wallet_unlocked", {
-      // Map "TTY prompt" / "KASPA_WALLET_PASSWORD env" → short forensic tag.
-      source: source.includes("env") ? "env" : "tty",
-      network: wallet.getNetworkId(),
-      address: wallet.getAddress(),
-    });
-    return true;
+    loaded = loadEncryptedWallet(password);
   } catch {
-    return false;
+    return false; // wrong password (or unreadable file): let the caller try again
   }
+
+  const notActivated = (why: string): true => {
+    console.error(`[kaspa-mcp] Wallet file decrypted but was NOT activated: ${why}`);
+    return true;
+  };
+
+  const envNetwork = process.env.KASPA_NETWORK;
+  const network = envNetwork || loaded.network;
+  if (!isSupportedNetwork(network)) {
+    return notActivated(
+      `${envNetwork ? "KASPA_NETWORK" : "the file's network"} is "${network}", ` +
+        `which is not supported (${SUPPORTED_NETWORKS_HINT}).`
+    );
+  }
+  const { accountIndex } = loaded;
+  if (!Number.isInteger(accountIndex) || accountIndex < 0 || accountIndex >= 2 ** 31) {
+    return notActivated(`the file's account index is not usable.`);
+  }
+  try {
+    assertMainnetAllowed(network);
+  } catch (e) {
+    return notActivated(e instanceof Error ? e.message : String(e));
+  }
+
+  let wallet: KaspaWallet;
+  let address: string;
+  try {
+    wallet = KaspaWallet.fromMnemonic(loaded.mnemonic, network, accountIndex);
+    address = wallet.getAddress(); // derive before activating: a wallet that cannot produce an address is never active
+  } catch {
+    return notActivated("its contents could not be turned into a wallet.");
+  }
+  setWalletInstance(wallet);
+
+  if (network !== loaded.network) {
+    console.error(
+      `[kaspa-mcp] Wallet file was created for "${loaded.network}"; using "${network}" ` +
+        `because KASPA_NETWORK is set.`
+    );
+  }
+  console.error(`[kaspa-mcp] Wallet unlocked via ${source}: ${address} (${network})`);
+  audit("wallet_unlocked", {
+    // Map "TTY prompt" / "KASPA_WALLET_PASSWORD env" → short forensic tag.
+    source: source.includes("env") ? "env" : "tty",
+    network,
+    address,
+  });
+  return true;
 }
 
 /** For tests: reset the once-only guard so a fresh unlock can be attempted. */

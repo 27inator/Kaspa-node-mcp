@@ -78,7 +78,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { KaspaWrpcClient } from "./services/kaspa-client.js";
 import { registerTools } from "./tools/kaspa-tools.js";
-import { registerWalletTools } from "./tools/wallet-tools.js";
+import { registerWalletTools, waitForSendsInFlight } from "./tools/wallet-tools.js";
+import { stopActivePrompts } from "./services/tty.js";
 import { walletFileExists } from "./services/wallet-store.js";
 import { isWalletConfigured, noteNodeNetwork } from "./services/wallet.js";
 import { tryStartupUnlock } from "./services/wallet-unlock.js";
@@ -159,15 +160,50 @@ async function runStdio(): Promise<void> {
   });
 
   // Handle shutdown
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await finishSendsBeforeExit();
+    // Never hang on the way out (a node connection that will not close).
+    setTimeout(() => process.exit(0), 2_000).unref();
     // Flush bucketed audit events before exit so a denial storm just
     // before shutdown still gets logged.
     flushPendingAudit();
-    await client.disconnect();
+    try { await client.disconnect(); } catch { /* exiting anyway */ }
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  // The client is the other end of stdin. When it goes away (it exited,
+  // crashed, or closed the pipe) nobody can talk to this server any more,
+  // and it must not stay behind holding an unlocked wallet in memory.
+  process.stdin.on("end", shutdown);
+  process.stdin.on("close", shutdown);
+}
+
+// How long shutdown gives an approval that has just arrived to reach the
+// signing step, and how long it then waits for a send that is being signed
+// or submitted (a hung submit gives up by itself after 60 seconds).
+const APPROVAL_SETTLE_MS = 200;
+const SEND_DRAIN_MS = 75_000;
+
+/**
+ * First step of every shutdown. Stops terminal prompts that are still
+ * waiting, then lets an approved send finish, so that its outcome and
+ * transaction id reach the audit log before the process goes.
+ */
+async function finishSendsBeforeExit(): Promise<void> {
+  stopActivePrompts();
+  await new Promise((resolve) => setTimeout(resolve, APPROVAL_SETTLE_MS));
+  const unfinished = await waitForSendsInFlight(SEND_DRAIN_MS);
+  if (unfinished > 0) {
+    console.error(
+      `[kaspa-mcp] exiting with ${unfinished} approved send(s) still unfinished after ` +
+        `${SEND_DRAIN_MS / 1000}s. Their outcome is unknown: look for "confirm_attempted" ` +
+        `records with approved=true and no result after them in the audit log.`
+    );
+  }
 }
 
 async function runHttp(): Promise<void> {
@@ -190,7 +226,7 @@ async function runHttp(): Promise<void> {
 
   // Lazy upstream connect: bring the listener up immediately so /health
   // and the auth chain are reachable even when the Kaspa node is down.
-  // client.request() auto-connects on first use (see kaspa-client.ts:109),
+  // client.request() auto-connects on first use (KaspaWrpcClient.request),
   // so /mcp requests still see correct semantics.
   client.connect().catch((err) => {
     console.error(
@@ -245,9 +281,15 @@ async function runHttp(): Promise<void> {
 
   // Process-global rate limit. Loopback-only server means per-IP doesn't
   // give meaningful identity (see README threat model). Sits AFTER Host
-  // and Origin so DNS-rebinding / cross-origin probes don't drain the
-  // bucket, and BEFORE bearer auth + JSON parse so a token-guessing
-  // attacker can't cheaply spin work.
+  // and Origin, so a request with a foreign Host or Origin header is turned
+  // away without touching the bucket, and BEFORE bearer auth + JSON parse so
+  // a token-guessing attacker can't cheaply spin work.
+  //
+  // Known cost of that order: requests that pass Host/Origin but carry no
+  // valid token still spend from the one shared bucket. Any local process,
+  // and a web page whose requests reach loopback without an Origin header,
+  // can therefore lock the real client out for as long as it keeps going.
+  // Availability only; the README lists it as not defended.
   const httpBucket = new TokenBucket(
     policy.httpRateCapacity,
     policy.httpRateRefillPerSec,
@@ -279,6 +321,19 @@ async function runHttp(): Promise<void> {
 
   // Body parser only runs after auth. 256kb is far above any realistic
   // MCP request and far below anything that would feel like a DoS vector.
+  //
+  // The parser only reads bodies it recognises as JSON. A request with a
+  // look-alike content type (e.g. application/json-seq) would skip it, and
+  // the MCP transport would then read the whole body itself with no size
+  // limit. So anything that is not plain JSON is turned away first.
+  app.use((req, res, next) => {
+    if (req.method === "POST" && !req.is("application/json")) {
+      // req.is() is also false for a POST with no body at all.
+      res.status(415).json({ error: "POST requests need a JSON body with content-type application/json" });
+      return;
+    }
+    next();
+  });
   app.use(express.json({ limit: "256kb" }));
 
   app.post("/mcp", async (req, res) => {
@@ -320,9 +375,47 @@ async function runHttp(): Promise<void> {
       .json({ status: healthy ? "ok" : "disconnected" });
   });
 
+  // Last in the chain: errors from the middleware above (a body that is not
+  // valid JSON, or one over the size cap). Without this Express answers with
+  // a stack trace that includes file paths.
+  app.use(
+    (
+      err: { status?: number; statusCode?: number },
+      _req: import("express").Request,
+      res: import("express").Response,
+      _next: import("express").NextFunction,
+    ) => {
+      const raw = err?.status ?? err?.statusCode;
+      const status = typeof raw === "number" && raw >= 400 && raw < 600 ? raw : 500;
+      if (status >= 500) {
+        console.error(
+          `[kaspa-mcp] HTTP ${status} while handling a request: ` +
+            String((err as { message?: unknown } | undefined)?.message ?? "no message").slice(0, 200)
+        );
+      }
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
+      res
+        .status(status)
+        .json({ error: status === 413 ? "request body too large" : status < 500 ? "bad request" : "internal error" });
+    },
+  );
+
   // 127.0.0.1 only — never bind 0.0.0.0. The Host header check is a second
   // line of defense against DNS rebinding once we're listening.
-  app.listen(port, "127.0.0.1", () => {
+  app.listen(port, "127.0.0.1", (err?: Error) => {
+    // Express hands a failed bind (port already taken, no permission) to
+    // this same callback. Carrying on would log "bound" while some OTHER
+    // process owns the port — and the client would send its bearer token
+    // to that process.
+    if (err) {
+      console.error(
+        `[kaspa-mcp] Could not bind 127.0.0.1:${port}: ${err.message}. Exiting.`
+      );
+      process.exit(1);
+    }
     console.error(
       `[kaspa-mcp] HTTP MCP server bound to 127.0.0.1:${port} (auth required)`
     );
@@ -337,11 +430,17 @@ async function runHttp(): Promise<void> {
     });
   });
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    await finishSendsBeforeExit();
     // Flush bucketed audit events before exit so a denial storm just
     // before shutdown still gets logged.
     flushPendingAudit();
-    await client.disconnect();
+    // Never hang on the way out (a node connection that will not close).
+    setTimeout(() => process.exit(0), 2_000).unref();
+    try { await client.disconnect(); } catch { /* exiting anyway */ }
     process.exit(0);
   };
   process.on("SIGINT", shutdown);

@@ -19,6 +19,7 @@ const SUITES = [
   "test-network-select.mjs",
   "test-read-tools.mjs",
   "test-tx-split.mjs",
+  "test-wallet-store.mjs",
   "test-wallet-unlock.mjs",
   "test-tool-gates.mjs",
   "test-mnemonic-gen.mjs",

@@ -83,6 +83,12 @@ export class KaspaWrpcClient {
   // collapse into a single underlying rpc.connect({}). Without this, two
   // callers can race on the same WASM RpcClient.
   private connectPromise: Promise<void> | null = null;
+  /**
+   * The wasm client's own connect attempt. It retries by itself until it
+   * gets through, so it is kept across our timeouts and waited on again by
+   * the next connect() instead of starting a second attempt beside it.
+   */
+  private rpcConnect: Promise<void> | null = null;
   // Network id the node last reported. Cleared whenever the socket drops,
   // so nothing keeps trusting an answer from a previous connection.
   private nodeNetworkId: string | null = null;
@@ -120,8 +126,16 @@ export class KaspaWrpcClient {
       // until the timeout fires.
       let timer: NodeJS.Timeout | undefined;
       try {
+        if (!this.rpcConnect) {
+          const attempt: Promise<void> = this.rpc.connect({});
+          this.rpcConnect = attempt;
+          // A failed attempt is forgotten so the next call starts a new one.
+          attempt.catch(() => {
+            if (this.rpcConnect === attempt) this.rpcConnect = null;
+          });
+        }
         await Promise.race([
-          this.rpc.connect({}),
+          this.rpcConnect,
           new Promise<never>((_, reject) => {
             timer = setTimeout(
               () => reject(new Error(
@@ -132,12 +146,23 @@ export class KaspaWrpcClient {
           }),
         ]);
         this.connected = true;
+        this.rpcConnect = null;
         console.error(`[kaspa-mcp] Connected to ${this.config.endpoint} (Borsh)`);
         await this.reportNetwork();
       } finally {
         if (timer) clearTimeout(timer);
         // Clear regardless of outcome so a failed connect doesn't permanently
         // pin a rejected promise; the next caller gets to try again.
+        //
+        // After a timeout the wasm client is still trying in the background,
+        // and that attempt is deliberately NOT cancelled here. Closing a
+        // socket that has connected at TCP level but not finished the
+        // WebSocket handshake makes the ws library raise an "error" event
+        // nobody listens for, which kills the whole process (reproduced
+        // offline against a port that accepts and then stays silent). The
+        // attempt stays in `rpcConnect` and the next connect() waits on it.
+        // The cost of leaving it: the process no longer ends by itself, so
+        // shutdown forces the exit.
         this.connectPromise = null;
       }
     })();
@@ -181,6 +206,11 @@ export class KaspaWrpcClient {
 
   async disconnect(): Promise<void> {
     this.connected = false;
+    // Only close a socket that is open. Closing one that is still connecting
+    // can kill the process (see connect()); such an attempt is left alone
+    // and the caller, which is on its way out, exits regardless.
+    if (this.rpc.isConnected !== true) return;
+    this.rpcConnect = null;
     try {
       await this.rpc.disconnect();
     } catch {
@@ -188,8 +218,13 @@ export class KaspaWrpcClient {
     }
   }
 
+  /**
+   * Whether there is a live socket right now. `connected` alone only says
+   * that connect() succeeded once; the wasm client knows if the socket has
+   * dropped since.
+   */
   isConnected(): boolean {
-    return this.connected;
+    return this.connected && this.rpc.isConnected === true;
   }
 
   /**

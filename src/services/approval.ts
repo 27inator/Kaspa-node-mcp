@@ -64,8 +64,12 @@ export async function resolveApproval(
 
   let line: string;
   try {
+    // The prompt itself must carry the transaction. A digest alone tells
+    // the human nothing: they would be approving whatever the model says
+    // the digest stands for.
     line = await channel.promptTty(
-      `Type APPROVE ${digest} to send: `,
+      `\n${preview}\n\nType APPROVE ${digest} to send this transaction, ` +
+        `or anything else to cancel: `,
       TTY_TIMEOUT_MS,
     );
   } catch {
@@ -86,9 +90,16 @@ export async function resolveApproval(
  * tool call (per-request in HTTP mode, lifelong in stdio mode). Each
  * registration captures the right one via closure.
  */
-export function makeApprovalChannel(mcpServer: McpServer): ApprovalChannel {
+export function makeApprovalChannel(
+  mcpServer: McpServer,
+  opts: { elicitation: boolean } = { elicitation: true },
+): ApprovalChannel {
   return {
     async tryElicit(preview, digest) {
+      // HTTP mode builds a fresh, stateless server per request, so there is
+      // no client session to ask. Say so here instead of relying on the SDK
+      // to throw.
+      if (!opts.elicitation) return "unsupported";
       try {
         // McpServer's inner Server is where elicitInput lives in the SDK.
         const inner = (mcpServer as unknown as { server: { elicitInput?: (params: unknown) => Promise<{ action: string; content?: Record<string, unknown> }> } }).server;

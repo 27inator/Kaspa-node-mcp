@@ -20,12 +20,17 @@
 
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { mkdtempSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const TMP_HOME = mkdtempSync(join(tmpdir(), "kaspa-mcp-savewallet-"));
-process.env.HOME = TMP_HOME;
+import { applyHermeticEnv, hermeticEnv, startServer } from "./hermetic-env.mjs";
+
+// Temp HOME, no inherited KASPA_* variables, dead node endpoints. A wallet
+// is only saved once its network is settled, so the suite names one; the
+// check about a placeholder network unsets it itself.
+const SUITE_NETWORK = "testnet-12";
+const TMP_HOME = applyHermeticEnv({ KASPA_NETWORK: SUITE_NETWORK });
 delete process.env.KASPA_WALLET_PASSWORD;
 delete process.env.KASPA_MNEMONIC;
 delete process.env.KASPA_PRIVATE_KEY;
@@ -93,7 +98,7 @@ async function testToolsListSchema() {
   const PORT = 4180;
   const TOKEN = "s".repeat(40);
   const env = {
-    ...process.env,
+    ...hermeticEnv(),
     KASPA_ENABLE_HTTP: "1",
     KASPA_MCP_TOKEN: TOKEN,
     KASPA_ENDPOINT: "ws://127.0.0.1:1",
@@ -104,19 +109,12 @@ async function testToolsListSchema() {
   delete env.KASPA_PRIVATE_KEY;
   delete env.KASPA_WALLET_PASSWORD;
 
-  const proc = spawn("node", ["dist/index.js"], { env, stdio: ["ignore", "ignore", "pipe"] });
+  const proc = startServer(env);
   let stderr = "";
   proc.stderr.on("data", (b) => (stderr += b.toString()));
 
   const base = `http://127.0.0.1:${PORT}`;
-  const deadline = Date.now() + 5000;
-  while (Date.now() < deadline) {
-    try {
-      const r = await fetch(`${base}/health`, { headers: { authorization: `Bearer ${TOKEN}` } });
-      if (r.status === 200 || r.status === 503) break;
-    } catch {}
-    await sleep(80);
-  }
+  await proc.listening;
 
   await fetch(`${base}/mcp`, {
     method: "POST",
@@ -214,6 +212,53 @@ try {
   }
 
   // ────────────────────────────────────────────────────────────────────
+  // 4b. Network still a placeholder (no KASPA_NETWORK, node never answered):
+  //     the file would record a guess for good. Refused, nothing written.
+  // ────────────────────────────────────────────────────────────────────
+  {
+    cleanupAll();
+    activateMnemonicWallet();
+    const { impl, captured } = freshTtyMock(TTY_PW);
+    _setTtyImplForTests(impl);
+    delete process.env.KASPA_NETWORK;
+    const result = await saveWalletHandler({}, { envPassword: ENV_PW });
+    process.env.KASPA_NETWORK = SUITE_NETWORK;
+    _resetTtyImpl();
+    const body = bodyOf(result);
+    check("network not settled: save refused, no file, no password asked",
+      isErr(result) && /network is not known/.test(body) && /Nothing was saved/.test(body) &&
+        !walletFileExists() && captured.passwordPrompts === 0, body.replace(/\s+/g, " ").slice(0, 110));
+  }
+
+  // ────────────────────────────────────────────────────────────────────
+  // 4c. A wallet file appears while this call waits at the password prompt
+  //     (another call got there first). The other file is left exactly as
+  //     it is and this call reports a clean refusal.
+  // ────────────────────────────────────────────────────────────────────
+  {
+    cleanupAll();
+    activateMnemonicWallet();
+    const { impl } = freshTtyMock(TTY_PW);
+    const OTHER_PW = "the-other-callers-password-000";
+    impl.promptPassword = async () => {
+      saveEncryptedWallet(KNOWN_MNEMONIC, OTHER_PW, "testnet-12", 0); // the other call wins the race
+      return TTY_PW;
+    };
+    _setTtyImplForTests(impl);
+    const before = () => readFileSync(getWalletFilePath(), "utf8");
+    const result = await saveWalletHandler({}, { envPassword: undefined });
+    _resetTtyImpl();
+    const body = bodyOf(result);
+    let stillTheirs = false, notOurs = false;
+    try { stillTheirs = loadEncryptedWallet(OTHER_PW).mnemonic === KNOWN_MNEMONIC; } catch { /* */ }
+    try { loadEncryptedWallet(TTY_PW); } catch { notOurs = true; }
+    check("file appears during the password prompt: refused, the other file untouched",
+      isErr(result) && /refusing to overwrite the existing wallet file/.test(body) && /Nothing was saved/.test(body) &&
+        stillTheirs && notOurs && before().length > 0 && !body.includes(TTY_PW) && !body.includes(OTHER_PW),
+      body.replace(/\s+/g, " ").slice(0, 110));
+  }
+
+  // ────────────────────────────────────────────────────────────────────
   // 5. No password source (no env, no TTY)
   // ────────────────────────────────────────────────────────────────────
   {
@@ -297,6 +342,17 @@ try {
       decryptOk &&
       !body.includes(ENV_PW);
     check("env path: success, file decrypts with env pw, no pw leak", ok, body.slice(0, 200));
+
+    // Saving a wallet leaves a record: where, which network, which address,
+    // where the password came from. Nothing secret.
+    const log = readFileSync(join(TMP_HOME, ".kaspa-mcp", "audit.log"), "utf8");
+    const saved = log.split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.event === "wallet_saved");
+    const rec = saved[saved.length - 1];
+    check("saving a wallet leaves an audit record with public facts only",
+      rec && rec.network === wallet.getNetworkId() && rec.address === wallet.getAddress() &&
+        rec.path === getWalletFilePath() && rec.source === "env" &&
+        !log.includes(ENV_PW) && !log.includes(TTY_PW) && !log.includes(KNOWN_MNEMONIC),
+      rec ? Object.keys(rec).join(",") : "no wallet_saved record");
   }
 
   // ────────────────────────────────────────────────────────────────────

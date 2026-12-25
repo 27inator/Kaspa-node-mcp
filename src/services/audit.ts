@@ -47,6 +47,8 @@ export function tokenHash(token: string): string {
 
 export type AuditEvent =
   | "wallet_unlocked"
+  | "wallet_generated"
+  | "wallet_saved"
   | "send_preview_created"
   | "confirm_attempted"
   | "confirm_submitted"

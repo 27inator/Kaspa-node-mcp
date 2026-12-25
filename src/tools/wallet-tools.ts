@@ -29,8 +29,13 @@ import {
   isSupportedNetwork,
   assertMainnetAllowed,
   resolveNetwork,
+  noteNodeNetwork,
 } from "../services/wallet.js";
-import { sendKaspa, buildPreview, signAndSubmit } from "../services/transaction.js";
+import {
+  buildPreview,
+  signAndSubmit,
+  SubmitOutcomeUnknownError,
+} from "../services/transaction.js";
 import { createPending, consumePending } from "../services/confirmations.js";
 import {
   resolveApproval,
@@ -162,10 +167,25 @@ export async function generateMnemonicHandler(args: {
   network?: NetworkTypeName;
 }): Promise<ToolTextResult> {
   const words = args.wordCount ?? 24;
-  const net: NetworkTypeName = args.network ?? resolveNetwork().network;
 
-  // 0. Mainnet gate: a tool argument alone cannot create a mainnet wallet.
+  // 0. Network. It is written into the wallet file, so it is never a guess:
+  //    with no argument, KASPA_NETWORK or a network the node has reported is
+  //    required. Mainnet gate: a tool argument alone cannot create a mainnet
+  //    wallet.
+  let net: NetworkTypeName;
   try {
+    if (args.network) {
+      net = args.network;
+    } else {
+      const resolved = resolveNetwork(); // throws: mainnet node without KASPA_NETWORK=mainnet
+      if (resolved.source === "default") {
+        throw new Error(
+          "the network for the new wallet is not known: KASPA_NETWORK is unset and the node " +
+            "has not reported one. No wallet was created.",
+        );
+      }
+      net = resolved.network;
+    }
     assertMainnetAllowed(net);
   } catch (e) {
     return jsonResult({ error: e instanceof Error ? e.message : String(e) }, true);
@@ -233,8 +253,21 @@ export async function generateMnemonicHandler(args: {
     const wallet = KaspaWallet.fromMnemonic(phrase, net, 0);
     const address = wallet.getAddress();
 
-    // 6. Encrypt + write file. If this throws, no display has occurred.
-    saveEncryptedWallet(phrase, password, net, 0);
+    // 6. Encrypt + write file. If this fails, no display has occurred. It
+    //    fails when a wallet file appeared since the check in step 2 (a
+    //    second call got there first); that file is left exactly as it is.
+    try {
+      saveEncryptedWallet(phrase, password, net, 0);
+    } catch (e) {
+      return jsonResult(
+        {
+          error:
+            `${e instanceof Error ? e.message : String(e)}. No new wallet was created ` +
+            `and no words were displayed.`,
+        },
+        true,
+      );
+    }
 
     // 7. Display words on /dev/tty only.
     const displayText = formatMnemonicDisplay(phrase, address, net);
@@ -244,6 +277,7 @@ export async function generateMnemonicHandler(args: {
       // File written, words not displayed. Activate the wallet so the
       // session can still proceed but warn loudly.
       setWalletInstance(wallet);
+      audit("wallet_generated", { network: net, address, path: getWalletFilePath(), displayed: false });
       return jsonResult(
         {
           status: "saved-but-not-displayed",
@@ -261,8 +295,10 @@ export async function generateMnemonicHandler(args: {
       );
     }
 
-    // 8. Activate wallet.
+    // 8. Activate wallet, and leave a record that one was created (public
+    //    facts only: where, which network, which address).
     setWalletInstance(wallet);
+    audit("wallet_generated", { network: net, address, path: getWalletFilePath(), displayed: true });
 
     // 9. Public, address-derived fingerprint.
     const fingerprint = publicFingerprint(net, address);
@@ -333,8 +369,43 @@ export function _reconfigurePreviewBucketForTests(capacity: number, refillPerSec
 //     kaspa_confirm_send_transaction with the matching token.
 //   - All cap / checksum / payload validation lives in buildPreview, not
 //     here. The tool layer is just the schema + wallet check.
-//   - Stderr write of the preview + token + digest goes to the operator's
-//     MCP-server log so they can see what the model just queued.
+//   - Stderr write of the preview + digest goes to the operator's
+//     MCP-server log so they can see what the model just queued. The confirm
+//     token itself is not written there.
+
+// ── Sends in flight ───────────────────────────────────────────────────
+// A send is "in flight" from the moment it is approved until its outcome
+// has been written to the audit log. Shutdown waits for these, so a client
+// that goes away right after approving cannot leave a transaction broadcast
+// with no record of its id.
+const sendsInFlight = new Set<Promise<void>>();
+
+function trackSendInFlight(): () => void {
+  let finished!: () => void;
+  const done = new Promise<void>((resolve) => { finished = resolve; });
+  sendsInFlight.add(done);
+  return () => {
+    sendsInFlight.delete(done);
+    finished();
+  };
+}
+
+/**
+ * Resolves when no approved send is still being signed or submitted, or
+ * after `maxMs`. Returns how many were still running at that point.
+ */
+export async function waitForSendsInFlight(maxMs: number): Promise<number> {
+  const deadline = Date.now() + maxMs;
+  while (sendsInFlight.size > 0 && Date.now() < deadline) {
+    let timer: NodeJS.Timeout | undefined;
+    await Promise.race([
+      Promise.all([...sendsInFlight]),
+      new Promise((resolve) => { timer = setTimeout(resolve, deadline - Date.now()); }),
+    ]);
+    clearTimeout(timer);
+  }
+  return sendsInFlight.size;
+}
 
 interface SendTxArgs {
   to: string;
@@ -437,9 +508,10 @@ export async function sendTransactionHandler(
   // queued without trusting the model to surface it faithfully.
   console.error("[kaspa-mcp] kaspa_send_transaction preview:");
   console.error(preview.previewText);
+  // The token itself is never logged: whoever holds it can start the
+  // approval step. The digest is enough to match log lines to a send.
   console.error(
-    `[kaspa-mcp] confirm_token=${token} digest=${digest} ` +
-      `expires=${new Date(expiresAt).toISOString()}`,
+    `[kaspa-mcp] digest=${digest} expires=${new Date(expiresAt).toISOString()}`,
   );
 
   // Audit: record what got queued WITHOUT logging the raw token.
@@ -578,10 +650,16 @@ export async function confirmSendTransactionHandler(
     method: approval.method,
   });
   const submitFn = deps.submit ?? signAndSubmit;
+  // In flight from here until the outcome is in the audit log; shutdown
+  // waits for it (waitForSendsInFlight).
+  const sendFinished = trackSendInFlight();
   try {
-    const result = await submitFn(entry.params);
+    const result = await submitFn(entry.params, entry.feeSompi);
+    // Under the test-only mock nothing reaches a node. Say so everywhere a
+    // reader could otherwise take the fake id for a real transaction.
+    const mock = result.mock ? { mock: true as const } : {};
     console.error(
-      `[kaspa-mcp] kaspa_confirm_send_transaction submitted: ` +
+      `[kaspa-mcp] kaspa_confirm_send_transaction ${result.mock ? "MOCK (not broadcast)" : "submitted"}: ` +
         `txId=${result.txId} fee=${result.fee} via=${approval.method}`,
     );
     audit("confirm_submitted", {
@@ -591,16 +669,41 @@ export async function confirmSendTransactionHandler(
       fee: result.fee,
       totalTransactions: result.totalTransactions,
       method: approval.method,
+      ...mock,
     });
     return jsonResult({
-      status: "submitted",
+      status: result.mock ? "mock_not_broadcast" : "submitted",
       txId: result.txId,
       fee: result.fee,
       totalTransactions: result.totalTransactions,
       approvalMethod: approval.method,
       digest: entry.digest,
+      ...mock,
     });
   } catch (e) {
+    if (e instanceof SubmitOutcomeUnknownError) {
+      // The node may have accepted it. This must not read as a plain
+      // failure, or the next step is a retry that pays twice.
+      audit("confirm_failed", {
+        tokenHash: tokenHash(parsed.data),
+        digest: entry.digest,
+        reason: "submit_outcome_unknown",
+        txId: e.txId,
+        earlierTxIds: e.earlierTxIds,
+        method: approval.method,
+      });
+      return jsonResult(
+        {
+          error: `outcome unknown: ${e.message}`,
+          outcome: "unknown",
+          txId: e.txId,
+          earlierTxIds: e.earlierTxIds,
+          approvalMethod: approval.method,
+          digest: entry.digest,
+        },
+        true,
+      );
+    }
     audit("confirm_failed", {
       tokenHash: tokenHash(parsed.data),
       digest: entry.digest,
@@ -614,6 +717,8 @@ export async function confirmSendTransactionHandler(
       },
       true,
     );
+  } finally {
+    sendFinished();
   }
 }
 
@@ -667,6 +772,22 @@ export async function saveWalletHandler(
         error:
           "Cannot save: wallet was loaded from a raw private key, not a " +
           "BIP39 mnemonic. Only mnemonic-based wallets can be persisted.",
+      },
+      true,
+    );
+  }
+
+  // 1b. The network is written into the file. A wallet built from env keys
+  //     before the node has answered carries the testnet-10 placeholder;
+  //     that must not be made permanent.
+  if (networkIsPlaceholder()) {
+    return jsonResult(
+      {
+        error:
+          `Cannot save yet: the wallet's network is not known. KASPA_NETWORK is unset and ` +
+          `the node has not reported its network, so the wallet's current label ` +
+          `("${wallet.getNetworkId()}") cannot be confirmed and is not written to a file. ` +
+          `Set KASPA_NETWORK or make the node reachable, then retry. Nothing was saved.`,
       },
       true,
     );
@@ -737,18 +858,28 @@ export async function saveWalletHandler(
   }
 
   try {
-    // 5. Encrypt + write. saveEncryptedWallet writes atomically (creates
-    //    the dir if missing, chmods the file 600).
-    saveEncryptedWallet(
-      mnemonic,
-      password,
-      wallet.getNetworkId(),
-      wallet.getAccountIndex(),
-    );
+    // 5. Encrypt + write. saveEncryptedWallet creates the dir if missing,
+    //    writes the file with mode 600, and fails rather than replace an
+    //    existing file (the check in step 2 can be stale by now: a second
+    //    call may have written one while this one waited for the password).
+    try {
+      saveEncryptedWallet(
+        mnemonic,
+        password,
+        wallet.getNetworkId(),
+        wallet.getAccountIndex(),
+      );
+    } catch (e) {
+      return jsonResult(
+        { error: `${e instanceof Error ? e.message : String(e)}. Nothing was saved.` },
+        true,
+      );
+    }
 
     // 6. Success. Public, address-derived fingerprint.
     const address = wallet.getAddress();
     const network = wallet.getNetworkId();
+    audit("wallet_saved", { network, address, path: getWalletFilePath(), source: passwordSource });
     return jsonResult({
       status: "saved",
       path: getWalletFilePath(),
@@ -822,6 +953,59 @@ function validateAddressForActiveWallet(address: string): void {
   }
 }
 
+/**
+ * A wallet built from env keys with no KASPA_NETWORK follows the node. The
+ * node connection is lazy, so on the very first tool call nothing has asked
+ * the node yet and the wallet would be built on the testnet-10 fallback.
+ * Ask first. Best-effort: with the node unreachable the caller still gets
+ * its own, clearer error (and any send is refused by the node-network check
+ * in transaction.ts regardless).
+ */
+async function primeNodeNetwork(client: KaspaWrpcClient): Promise<void> {
+  // Only while the network is still a placeholder: once KASPA_NETWORK or the
+  // node has settled it there is nothing to ask, and no round trip to pay.
+  if (!networkIsPlaceholder()) return;
+  try {
+    noteNodeNetwork(await client.getNodeNetworkId());
+  } catch {
+    /* handled by the caller's own path */
+  }
+}
+
+/** True while neither KASPA_NETWORK nor the node has said which network this is. */
+function networkIsPlaceholder(): boolean {
+  try {
+    return resolveNetwork().source === "default";
+  } catch {
+    return false; // a refusal (mainnet without KASPA_NETWORK=mainnet) is not a placeholder
+  }
+}
+
+/**
+ * Network for a brand-new wallet when the caller named none: KASPA_NETWORK,
+ * else what the node reports. Never the fallback — the answer is written
+ * into the wallet file, so a guess would outlive this session.
+ */
+export async function networkForNewWallet(
+  client: Pick<KaspaWrpcClient, "getNodeNetworkId">,
+): Promise<NetworkTypeName> {
+  if (!process.env.KASPA_NETWORK) {
+    const reported = await client.getNodeNetworkId(); // throws when unknown
+    if (!isSupportedNetwork(reported)) {
+      throw new Error(
+        `the node reports network "${reported}", which this server does not support for wallets ` +
+          `(${SUPPORTED_NETWORKS_HINT})`,
+      );
+    }
+    noteNodeNetwork(reported);
+  }
+  const { network, source } = resolveNetwork(); // throws: mainnet node without KASPA_NETWORK=mainnet
+  if (source === "default") {
+    throw new Error("the node's network is not known");
+  }
+  return network;
+}
+
 export function registerWalletTools(
   server: McpServer,
   client: KaspaWrpcClient
@@ -869,6 +1053,7 @@ Returns:
         };
       }
 
+      await primeNodeNetwork(client);
       const wallet = getWallet();
       return {
         content: [
@@ -899,7 +1084,7 @@ Returns:
   // Pending state lives in services/confirmations.ts as a module-singleton
   // so it survives across HTTP per-request McpServer instances.
   if (policy.enableSigning) {
-  const channel = makeApprovalChannel(server);
+  const channel = makeApprovalChannel(server, { elicitation: !policy.enableHttp });
 
   server.registerTool(
     "kaspa_send_transaction",
@@ -944,7 +1129,10 @@ Returns:
         openWorldHint: true,
       },
     },
-    async (args) => sendTransactionHandler(args),
+    async (args) => {
+      await primeNodeNetwork(client);
+      return sendTransactionHandler(args);
+    },
   );
 
   server.registerTool(
@@ -999,7 +1187,7 @@ Encryption password comes from KASPA_WALLET_PASSWORD env (when set) or a /dev/tt
 
 Args:
   - wordCount: 12 or 24 words (default: 24)
-  - network: network for address derivation (default: KASPA_NETWORK, else the connected node's network, else testnet-10)
+  - network: network for address derivation (default: KASPA_NETWORK, else the connected node's network; if neither is known the call fails rather than guess)
 
 Returns:
   - status: "saved" or "saved-but-not-displayed"
@@ -1020,7 +1208,7 @@ Returns:
           .optional()
           .describe(
             `Network for address derivation: ${SUPPORTED_NETWORKS_HINT}. ` +
-              "Default: KASPA_NETWORK, else the connected node's network, else testnet-10. " +
+              "Default: KASPA_NETWORK, else the connected node's network. " +
               "mainnet requires KASPA_NETWORK=mainnet."
           ),
       },
@@ -1031,7 +1219,23 @@ Returns:
         openWorldHint: false,
       },
     },
-    generateMnemonicHandler,
+    async (args) => {
+      let network: NetworkTypeName;
+      try {
+        network = args.network ?? (await networkForNewWallet(client));
+      } catch (e) {
+        return jsonResult(
+          {
+            error:
+              `No wallet was created: ${e instanceof Error ? e.message : String(e)} ` +
+              `The network for a new wallet comes from KASPA_NETWORK, else from the node; ` +
+              `it is never guessed. Pass "network" or set KASPA_NETWORK to choose one yourself.`,
+          },
+          true,
+        );
+      }
+      return generateMnemonicHandler({ ...args, network });
+    },
   );
   } // end if (policy.enableWalletSetup) — generate_mnemonic
 
@@ -1117,7 +1321,10 @@ Next session, the server unlocks the wallet at startup via /dev/tty (preferred) 
         openWorldHint: false,
       },
     },
-    async (args) => saveWalletHandler(args),
+    async (args) => {
+      await primeNodeNetwork(client);
+      return saveWalletHandler(args);
+    },
   );
   } // end if (policy.enableWalletSetup) — save_wallet
 
