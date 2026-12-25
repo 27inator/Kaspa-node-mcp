@@ -52,7 +52,7 @@ export interface BlockHeader {
   daaScore: number;
   hash: string;
   hashMerkleRoot: string;
-  nonce: number;
+  nonce: number | string; // u64: a decimal string above 2^53
   parentsByLevel: string[][];
   pruningPoint: string;
   timestamp: number;
@@ -65,7 +65,7 @@ export interface TransactionInput {
     index: number;
     transactionId: string;
   };
-  sequence: number;
+  sequence: number | string;
   sigOpCount: number;
   signatureScript: string;
   verboseData: unknown;
@@ -73,7 +73,7 @@ export interface TransactionInput {
 
 export interface ScriptPublicKey {
   scriptPublicKey: string;
-  value: number;
+  value: number | string;
   verboseData?: {
     scriptPublicKeyAddress: string;
     scriptPublicKeyType: string;
@@ -130,10 +130,10 @@ export interface UtxoEntry {
     transactionId: string;
   };
   utxoEntry: {
-    amount: number;
-    blockDaaScore: number;
+    amount: number | string;
+    blockDaaScore: number | string;
     isCoinbase: boolean;
-    scriptPublicKey: string;
+    scriptPublicKey: unknown;
   };
 }
 
@@ -144,7 +144,7 @@ export interface GetUtxosByAddressesResponse {
 // ── getBalanceByAddress ──────────────────────────────────────────────
 
 export interface GetBalanceByAddressResponse {
-  balance: number;
+  balance: number | string;
 }
 
 // ── getMempoolEntries ────────────────────────────────────────────────
@@ -175,8 +175,8 @@ export interface GetVirtualChainFromBlockResponse {
 // ── getCoinSupply ────────────────────────────────────────────────────
 
 export interface GetCoinSupplyResponse {
-  circulatingSompi: number;
-  maxSompi: number;
+  circulatingSompi: number | string;
+  maxSompi: number | string;
 }
 
 // ── submitTransaction ────────────────────────────────────────────────
@@ -203,6 +203,24 @@ export interface KpmAnchorPayload {
 /** 1 KAS = 100,000,000 sompi */
 export const SOMPI_PER_KAS = 100_000_000;
 
-export function sompiToKas(sompi: number): string {
-  return (sompi / SOMPI_PER_KAS).toFixed(8);
+/**
+ * Exact sompi → KAS string. Uses integer maths so values above 2^53 (e.g.
+ * the coin supply) are not rounded; accepts the string form that
+ * bigintToJson() produces for such values.
+ */
+export function sompiToKas(sompi: number | string | bigint): string {
+  const v = typeof sompi === "number" ? BigInt(Math.trunc(sompi)) : BigInt(sompi);
+  const abs = v < 0n ? -v : v;
+  const whole = abs / BigInt(SOMPI_PER_KAS);
+  const frac = (abs % BigInt(SOMPI_PER_KAS)).toString().padStart(8, "0");
+  return `${v < 0n ? "-" : ""}${whole}.${frac}`;
+}
+
+/**
+ * JSON-safe form of a bigint: a number when it fits exactly, otherwise a
+ * decimal string. Never a rounded number.
+ */
+export function bigintToJson(value: bigint): number | string {
+  const n = Number(value);
+  return Number.isSafeInteger(n) ? n : value.toString();
 }

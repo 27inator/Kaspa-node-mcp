@@ -17,6 +17,10 @@ import {
   mkdirSync,
   existsSync,
   chmodSync,
+  openSync,
+  closeSync,
+  fsyncSync,
+  unlinkSync,
 } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -31,6 +35,7 @@ const SCRYPT_P = 1;
 const KEY_LEN = 32; // AES-256
 const SALT_LEN = 16;
 const IV_LEN = 12; // GCM standard
+const AUTH_TAG_LEN = 16;
 
 interface WalletFile {
   version: 1;
@@ -94,7 +99,33 @@ export function saveEncryptedWallet(
     mkdirSync(WALLET_DIR, { mode: 0o700 });
   }
 
-  writeFileSync(WALLET_FILE, JSON.stringify(data, null, 2), { mode: 0o600 });
+  // "wx": create, and fail if the file is already there. Callers check for
+  // an existing file first, but they then wait for a password (up to a
+  // minute); a second call can get in between. Without this the later write
+  // would silently replace a wallet whose words someone just wrote down.
+  let fd: number;
+  try {
+    fd = openSync(WALLET_FILE, "wx", 0o600);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+      throw new Error(
+        `refusing to overwrite the existing wallet file at ${WALLET_FILE}`
+      );
+    }
+    throw e;
+  }
+  // From here the file is ours: this call created it. If writing it fails
+  // (disk full, for one), remove it, so a truncated file is not left behind
+  // to block the next attempt and be reported as a wrong password.
+  try {
+    writeFileSync(fd, JSON.stringify(data, null, 2));
+    fsyncSync(fd);
+    closeSync(fd);
+  } catch (e) {
+    try { closeSync(fd); } catch { /* already closed */ }
+    try { unlinkSync(WALLET_FILE); } catch { /* nothing to remove */ }
+    throw e;
+  }
   chmodSync(WALLET_FILE, 0o600);
 }
 
@@ -124,10 +155,12 @@ export function loadEncryptedWallet(password: string): DecryptedWallet {
   const ciphertext = Buffer.from(data.ciphertext, "base64");
   const key = deriveKey(password, salt);
 
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(authTag);
+  // Pin the tag length: without it Node accepts a truncated tag, which
+  // weakens the integrity check on the file.
+  const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: AUTH_TAG_LEN });
 
   try {
+    decipher.setAuthTag(authTag); // throws on a tag of the wrong length
     const plaintext = Buffer.concat([
       decipher.update(ciphertext),
       decipher.final(),

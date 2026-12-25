@@ -22,19 +22,25 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 
 import * as kaspa from "kaspa-wasm";
-import {
+import { applyHermeticEnv } from "./hermetic-env.mjs";
+
+// Temp HOME before the modules below load: they fix the wallet-file path at
+// import time, and this suite writes and deletes that file.
+applyHermeticEnv();
+
+const {
   saveEncryptedWallet,
   loadEncryptedWallet,
   walletFileExists,
   getWalletFilePath,
-} from "./dist/services/wallet-store.js";
-import {
+} = await import("./dist/services/wallet-store.js");
+const {
   KaspaWallet,
   getWallet,
   setWalletInstance,
   clearWalletInstance,
   isWalletConfigured,
-} from "./dist/services/wallet.js";
+} = await import("./dist/services/wallet.js");
 
 const { Mnemonic } = kaspa;
 
@@ -164,22 +170,33 @@ try {
   assert(pkWallet.getMnemonic() === undefined, "Private-key wallet has no mnemonic");
   assert(pkWallet.getAddress() === address, "Same address from same private key");
 
-  // ── Test 8: Overwrite existing file ───────────────────────────────
-  console.log("\n=== Test 8: Overwrite Existing Wallet File ===");
+  // ── Test 8: An existing file is never replaced ────────────────────
+  // (This used to assert the opposite — that a second save silently
+  // overwrote the first wallet. That was the defect: a wallet whose words
+  // someone had just written down could be replaced by a later call.)
+  console.log("\n=== Test 8: Existing Wallet File Is Never Replaced ===");
   const mnemonic2 = Mnemonic.random(12);
   const phrase2 = mnemonic2.phrase;
-  const wallet3 = KaspaWallet.fromMnemonic(phrase2, "testnet-11", 2);
+  const before = readFileSync(WALLET_FILE, "utf8");
+  assertThrows(
+    () => saveEncryptedWallet(phrase2, "different-pass", "testnet-11", 2),
+    "refusing to overwrite the existing wallet file",
+    "Second save is refused while a wallet file exists"
+  );
+  assert(readFileSync(WALLET_FILE, "utf8") === before, "Existing file is byte-for-byte unchanged");
+  assert(loadEncryptedWallet(PASSWORD).mnemonic === phrase, "Original wallet still decrypts with its password");
+
+  // Once the old file is moved away, a different wallet can be saved.
+  unlinkSync(WALLET_FILE);
   saveEncryptedWallet(phrase2, "different-pass", "testnet-11", 2);
   const loaded2 = loadEncryptedWallet("different-pass");
-  assert(loaded2.mnemonic === phrase2, "Overwritten file has new mnemonic");
-  assert(loaded2.network === "testnet-11", "Overwritten file has new network");
-  assert(loaded2.accountIndex === 2, "Overwritten file has new account index");
-
-  // Old password no longer works
+  assert(loaded2.mnemonic === phrase2, "New file has the new mnemonic");
+  assert(loaded2.network === "testnet-11", "New file has the new network");
+  assert(loaded2.accountIndex === 2, "New file has the new account index");
   assertThrows(
     () => loadEncryptedWallet(PASSWORD),
     "Incorrect password",
-    "Old password rejected after overwrite"
+    "Old password does not open the new file"
   );
 
   // ── Test 9: Delete file, verify walletFileExists ──────────────────

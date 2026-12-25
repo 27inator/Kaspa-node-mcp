@@ -1,28 +1,113 @@
 /**
- * Kaspa Node MCP tools.
+ * Kaspa Node MCP tools: the read-only queries.
  *
- * All tools are read-only. This MCP server never submits transactions
- * or modifies node state. It's designed for verification and monitoring.
+ * Nothing in this file submits a transaction or changes node state. The
+ * wallet and send tools live in wallet-tools.ts and are registered only when
+ * their gates are on.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { KaspaWrpcClient } from "../services/kaspa-client.js";
+import { KaspaWrpcClient, toPlainObject } from "../services/kaspa-client.js";
 import { parseKpmPayload } from "../services/kpm-payload.js";
+import { validateKaspaAddress, assertAddressOnNetwork } from "../services/address-validator.js";
+import {
+  kaspaAddressLooseSchema,
+  hashHexSchema,
+} from "../validation.js";
 import type {
   GetInfoResponse,
   GetServerInfoResponse,
   GetBlockDagInfoResponse,
   GetBlockResponse,
-  GetUtxosByAddressesResponse,
   GetBalanceByAddressResponse,
   GetCoinSupplyResponse,
   Block,
   Transaction,
+  UtxoEntry,
 } from "../types.js";
-import { sompiToKas } from "../types.js";
+import { sompiToKas, bigintToJson } from "../types.js";
+
+/**
+ * Bring a UTXO entry into the documented shape
+ * `{ address, outpoint, utxoEntry: { amount, blockDaaScore, isCoinbase, scriptPublicKey } }`.
+ *
+ * kaspa-wasm returns UtxoEntryReference objects whose JSON form nests the
+ * data under `entry` and gives the address as `{ prefix, payload }`.
+ */
+export function normalizeUtxoEntry(raw: unknown): UtxoEntry {
+  const r = (raw ?? {}) as Record<string, unknown>;
+  const inner = (r.utxoEntry ?? r.entry ?? r) as Record<string, unknown>;
+  const pick = (key: string) => inner[key] ?? r[key];
+
+  const addr = pick("address");
+  const address =
+    addr && typeof addr === "object"
+      ? `${(addr as { prefix?: string }).prefix}:${(addr as { payload?: string }).payload}`
+      : String(addr ?? "");
+
+  const outpoint = (pick("outpoint") ?? {}) as { transactionId?: string; index?: number };
+  return {
+    address,
+    outpoint: {
+      transactionId: String(outpoint.transactionId ?? ""),
+      index: Number(outpoint.index ?? 0),
+    },
+    utxoEntry: {
+      amount: (pick("amount") ?? 0) as number | string,
+      blockDaaScore: (pick("blockDaaScore") ?? 0) as number | string,
+      isCoinbase: pick("isCoinbase") === true,
+      scriptPublicKey: pick("scriptPublicKey"),
+    },
+  };
+}
+
+export const UTXO_DEFAULT_LIMIT = 100;
+export const UTXO_MAX_LIMIT = 1000;
+
+/** Amount of a raw entry: a kaspa-wasm getter (bigint) or an already-plain value. */
+function rawUtxoAmount(raw: unknown): bigint {
+  const direct = (raw as { amount?: unknown } | null)?.amount;
+  if (typeof direct === "bigint") return direct;
+  return BigInt(normalizeUtxoEntry(toPlainObject(raw)).utxoEntry.amount);
+}
+
+/**
+ * Summarise a raw getUtxosByAddresses result without converting every entry.
+ *
+ * An address can own hundreds of thousands of UTXOs (seen live: 286,412 on
+ * one testnet address), which as JSON is over 100 MB. The total and count
+ * always cover every entry; only the `limit` largest are returned in full.
+ */
+export function summarizeUtxos(rawEntries: unknown[], limit: number = UTXO_DEFAULT_LIMIT) {
+  const withAmounts = rawEntries.map((raw) => ({ raw, amount: rawUtxoAmount(raw) }));
+  const total = withAmounts.reduce((sum, e) => sum + e.amount, 0n);
+  withAmounts.sort((a, b) => (a.amount < b.amount ? 1 : a.amount > b.amount ? -1 : 0));
+  const entries = withAmounts
+    .slice(0, limit)
+    .map((e) => normalizeUtxoEntry(toPlainObject(e.raw)));
+  return {
+    totalUtxos: rawEntries.length,
+    totalBalance: bigintToJson(total),
+    totalBalanceKas: sompiToKas(total),
+    returned: entries.length,
+    truncated: entries.length < rawEntries.length,
+    entries,
+  };
+}
 
 export function registerTools(server: McpServer, client: KaspaWrpcClient): void {
+
+  /**
+   * Checksum first (no network needed), then make sure every address is on
+   * the node's network. Fails closed: if the node's network cannot be
+   * determined, the query is refused rather than answered unchecked.
+   */
+  async function checkAddresses(addresses: string[]): Promise<void> {
+    for (const a of addresses) validateKaspaAddress(a);
+    const net = await client.getNodeNetworkId();
+    for (const a of addresses) assertAddressOnNetwork(a, net);
+  }
 
   // ── Node Health ────────────────────────────────────────────────────
 
@@ -139,10 +224,7 @@ Returns:
   - block.verboseData: includes transactionIds, isChainBlock, selectedParentHash, mergeSetBlues/Reds
   - block.transactions: full transaction objects (only if includeTransactions=true)`,
       inputSchema: {
-        hash: z.string()
-          .length(64, "Block hash must be exactly 64 hex characters")
-          .regex(/^[0-9a-f]+$/, "Block hash must be lowercase hex")
-          .describe("Block hash (64-char lowercase hex)"),
+        hash: hashHexSchema.describe("Block hash (64-char lowercase hex)"),
         includeTransactions: z.boolean()
           .default(false)
           .describe("Include full transaction data (can be large)"),
@@ -177,15 +259,15 @@ Returns:
       description: `Get the balance of a Kaspa address in both sompi and KAS. Requires UTXO index to be enabled on the node.
 
 Args:
-  - address: Kaspa address (e.g. "kaspatest:qq..." for testnet, "kaspa:qq..." for mainnet)
+  - address: Kaspa address on the node's network (e.g. "kaspatest:qq..." for testnet, "kaspa:qq..." for mainnet). An address from another network is rejected.
 
 Returns:
   - balance: balance in sompi (1 KAS = 100,000,000 sompi)
   - balanceKas: balance formatted in KAS`,
       inputSchema: {
-        address: z.string()
-          .min(10, "Address too short")
-          .describe("Kaspa address (kaspa: or kaspatest: prefix)"),
+        address: kaspaAddressLooseSchema.describe(
+          "Kaspa address on the node's network. Checksum and network prefix are verified server-side."
+        ),
       },
       annotations: {
         readOnlyHint: true,
@@ -195,6 +277,11 @@ Returns:
       },
     },
     async ({ address }) => {
+      // Checksum + network check before we forward the value to the node —
+      // gives the model a clean validation error instead of an opaque RPC
+      // failure or another network's balance.
+      await checkAddresses([address]);
+
       // Some node versions return empty for getBalanceByAddress,
       // so we fall back to summing UTXOs
       try {
@@ -219,14 +306,11 @@ Returns:
       }
 
       // Fallback: sum UTXOs
-      const utxoData = (await client.request("getUtxosByAddresses", {
+      const utxoData = (await client.requestRaw("getUtxosByAddresses", {
         addresses: [address],
-      })) as unknown as GetUtxosByAddressesResponse;
+      })) as { entries?: unknown[] };
 
-      const totalSompi = (utxoData.entries ?? []).reduce(
-        (sum, entry) => sum + entry.utxoEntry.amount,
-        0
-      );
+      const totalSompi = summarizeUtxos(utxoData.entries ?? [], 0).totalBalance;
 
       return {
         content: [{
@@ -250,10 +334,14 @@ Returns:
       description: `Get the unspent transaction outputs (UTXOs) for one or more Kaspa addresses. Use this to check UTXO fragmentation, verify wallet state, or find specific transaction references.
 
 Args:
-  - addresses: array of Kaspa addresses to query
+  - addresses: array of Kaspa addresses on the node's network (addresses from another network are rejected)
+
+  - limit: how many UTXOs to return in full, largest first (default 100, max 1000)
 
 Returns:
-  Array of UTXO entries, each containing:
+  - totalUtxos / totalBalance / totalBalanceKas: count and exact sum over EVERY UTXO
+  - returned / truncated: how many entries are listed, and whether more exist
+  - entries: the largest UTXOs, each containing:
   - address: the owning address
   - outpoint.transactionId: the transaction that created this UTXO
   - outpoint.index: output index within that transaction
@@ -261,10 +349,12 @@ Returns:
   - utxoEntry.blockDaaScore: DAA score of the block containing this UTXO
   - utxoEntry.isCoinbase: whether this is a coinbase output`,
       inputSchema: {
-        addresses: z.array(z.string().min(10))
-          .min(1, "At least one address required")
-          .max(100, "Maximum 100 addresses per query")
+        addresses: z.array(kaspaAddressLooseSchema)
+          .min(1, "at least one address required")
+          .max(100, "maximum 100 addresses per query")
           .describe("Array of Kaspa addresses"),
+        limit: z.number().int().min(1).max(UTXO_MAX_LIMIT).default(UTXO_DEFAULT_LIMIT)
+          .describe(`How many UTXOs to return in full, largest first (default ${UTXO_DEFAULT_LIMIT}, max ${UTXO_MAX_LIMIT}). Totals always cover every UTXO.`),
       },
       annotations: {
         readOnlyHint: true,
@@ -273,25 +363,34 @@ Returns:
         openWorldHint: true,
       },
     },
-    async ({ addresses }) => {
-      const data = (await client.request("getUtxosByAddresses", {
-        addresses,
-      })) as unknown as GetUtxosByAddressesResponse;
+    async ({ addresses, limit }) => {
+      // Validate every address upfront so a single bad checksum produces a
+      // single clean error, not a partial RPC response.
+      await checkAddresses(addresses);
 
-      const totalSompi = (data.entries ?? []).reduce(
-        (sum, entry) => sum + entry.utxoEntry.amount,
-        0
-      );
+      let data: { entries?: unknown[] };
+      try {
+        data = (await client.requestRaw("getUtxosByAddresses", {
+          addresses,
+        })) as { entries?: unknown[] };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/WebSocket disconnected|timed out/i.test(msg)) {
+          // Seen live: a node hangs up instead of answering for an address
+          // with an extremely large UTXO set.
+          throw new Error(
+            `the node could not deliver the UTXO list (${msg}). The address set probably ` +
+              `holds too many UTXOs for one response. kaspa_get_balance still works for the total; ` +
+              `query fewer addresses at a time if you passed several.`
+          );
+        }
+        throw err;
+      }
 
       return {
         content: [{
           type: "text" as const,
-          text: JSON.stringify({
-            totalUtxos: data.entries?.length ?? 0,
-            totalBalance: totalSompi,
-            totalBalanceKas: sompiToKas(totalSompi),
-            entries: data.entries ?? [],
-          }, null, 2),
+          text: JSON.stringify(summarizeUtxos(data.entries ?? [], limit), null, 2),
         }],
       };
     }
@@ -316,14 +415,8 @@ Returns:
   - transaction: full transaction object if found
   - kpmPayload: parsed KPM anchor data if the transaction contains a KPM payload`,
       inputSchema: {
-        blockHash: z.string()
-          .length(64, "Block hash must be 64 hex chars")
-          .regex(/^[0-9a-f]+$/, "Must be lowercase hex")
-          .describe("Block hash to search in"),
-        transactionId: z.string()
-          .length(64, "Transaction ID must be 64 hex chars")
-          .regex(/^[0-9a-f]+$/, "Must be lowercase hex")
-          .describe("Transaction ID to find"),
+        blockHash: hashHexSchema.describe("Block hash to search in"),
+        transactionId: hashHexSchema.describe("Transaction ID to find"),
       },
       annotations: {
         readOnlyHint: true,
@@ -413,10 +506,7 @@ Returns:
   - blockDaaScore: DAA score of that block
   - kpmPayload: parsed KPM payload if present`,
       inputSchema: {
-        transactionId: z.string()
-          .length(64, "Transaction ID must be 64 hex chars")
-          .regex(/^[0-9a-f]+$/, "Must be lowercase hex")
-          .describe("Transaction ID to search for"),
+        transactionId: hashHexSchema.describe("Transaction ID to search for"),
         maxBlocks: z.number()
           .int()
           .min(1)
@@ -437,59 +527,92 @@ Returns:
 
       const visited = new Set<string>();
       const queue = [...dagInfo.tipHashes];
+      // blocksChecked counts blocks actually read. Blocks the node could not
+      // return are counted separately and turn the result into an error, so
+      // "not found" never covers blocks nobody looked at.
       let blocksChecked = 0;
+      let blocksUnreadable = 0;
+      let unreadableInARow = 0;
+      let lastError = "";
 
-      while (queue.length > 0 && blocksChecked < maxBlocks) {
+      while (queue.length > 0 && blocksChecked + blocksUnreadable < maxBlocks) {
         const hash = queue.shift()!;
         if (visited.has(hash)) continue;
         visited.add(hash);
-        blocksChecked++;
 
+        // Only the node call sits in the try: a block is "unreadable" when
+        // the node did not hand it over, not when something later in this
+        // loop goes wrong.
+        let block: GetBlockResponse["block"];
         try {
           const blockData = (await client.request("getBlock", {
             hash,
             includeTransactions: true,
           })) as unknown as GetBlockResponse;
-
-          const txIds = blockData.block.verboseData?.transactionIds ?? [];
-          if (txIds.includes(transactionId)) {
-            const tx = blockData.block.transactions?.find(
-              (t) => t.verboseData?.transactionId === transactionId
-            );
-
-            const result: Record<string, unknown> = {
-              found: true,
-              transactionId,
-              blockHash: hash,
-              blockDaaScore: blockData.block.header.daaScore,
-              blockTimestamp: blockData.block.header.timestamp,
-              isChainBlock: blockData.block.verboseData?.isChainBlock,
-              blocksSearched: blocksChecked,
-            };
-
-            if (tx?.payload) {
-              result.kpmPayload = parseKpmPayload(tx.payload);
-            }
-
-            return {
-              content: [{
-                type: "text" as const,
-                text: JSON.stringify(result, null, 2),
-              }],
-            };
+          if (!blockData?.block?.header) {
+            throw new Error("the node returned no block for this hash");
           }
-
-          // Add parent hashes to queue (level 0 parents)
-          const parents = blockData.block.header.parentsByLevel?.[0] ?? [];
-          for (const parent of parents) {
-            if (!visited.has(parent)) {
-              queue.push(parent);
-            }
-          }
+          block = blockData.block;
         } catch (err) {
-          // Block might be pruned or unavailable — skip
+          blocksUnreadable++;
+          unreadableInARow++;
+          lastError = err instanceof Error ? err.message : String(err);
+          // Several in a row means the node is not answering; stop instead
+          // of working through the rest of the queue one timeout at a time.
+          if (unreadableInARow >= 3) break;
           continue;
         }
+
+        blocksChecked++;
+        unreadableInARow = 0;
+
+        const txIds = block.verboseData?.transactionIds ?? [];
+        if (txIds.includes(transactionId)) {
+          const tx = block.transactions?.find(
+            (t) => t.verboseData?.transactionId === transactionId
+          );
+
+          const result: Record<string, unknown> = {
+            found: true,
+            transactionId,
+            blockHash: hash,
+            blockDaaScore: block.header.daaScore,
+            blockTimestamp: block.header.timestamp,
+            isChainBlock: block.verboseData?.isChainBlock,
+            blocksSearched: blocksChecked,
+          };
+
+          if (tx?.payload) {
+            result.kpmPayload = parseKpmPayload(tx.payload);
+          }
+
+          return {
+            content: [{
+              type: "text" as const,
+              text: JSON.stringify(result, null, 2),
+            }],
+          };
+        }
+
+        // Add parent hashes to queue (level 0 parents)
+        const parents = block.header.parentsByLevel?.[0] ?? [];
+        for (const parent of parents) {
+          if (!visited.has(parent)) {
+            queue.push(parent);
+          }
+        }
+      }
+
+      // "Not found" is only said about blocks that were read. If the node
+      // failed to return even one, the transaction may be in that one (and
+      // in everything behind it, which was then never reached).
+      if (blocksUnreadable > 0) {
+        throw new Error(
+          `search incomplete: the node did not return ${blocksUnreadable} of the blocks asked for` +
+            (unreadableInARow >= 3 ? ` (${unreadableInARow} in a row, so the search stopped)` : "") +
+            `. Last error: ${lastError}. ${blocksChecked} block(s) were read without finding the ` +
+            `transaction. This is not a "not found" result.`
+        );
       }
 
       return {
@@ -499,7 +622,8 @@ Returns:
             found: false,
             transactionId,
             blocksSearched: blocksChecked,
-            message: `Transaction not found in the last ${blocksChecked} blocks. It may be in an older block, not yet confirmed, or the transaction ID may be incorrect.`,
+            message:
+              `Transaction not found in the last ${blocksChecked} blocks. It may be in an older block, not yet confirmed, or the transaction ID may be incorrect.`,
           }, null, 2),
         }],
       };
@@ -526,22 +650,14 @@ Args:
   - expectedHash: (optional) the event hash or merkle root you expect to find — if provided, the tool verifies it matches
 
 Returns:
-  - verified: whether the KPM anchor was found and valid
+  - verified: true when the payload is a well-formed KPM anchor and, if expectedHash was given, it matches. Without expectedHash this says nothing about WHICH data was anchored
   - anchorMode: INDIVIDUAL or MERKLE
   - hash: the 32-byte hash from the on-chain payload
   - hashMatch: whether expectedHash matches (if provided)`,
       inputSchema: {
-        blockHash: z.string()
-          .length(64, "Block hash must be 64 hex chars")
-          .regex(/^[0-9a-f]+$/, "Must be lowercase hex")
-          .describe("Block hash from KPM event record"),
-        transactionId: z.string()
-          .length(64, "Transaction ID must be 64 hex chars")
-          .regex(/^[0-9a-f]+$/, "Must be lowercase hex")
-          .describe("kaspa_txid from KPM event record"),
-        expectedHash: z.string()
-          .length(64, "Expected hash must be 64 hex chars")
-          .regex(/^[0-9a-f]+$/, "Must be lowercase hex")
+        blockHash: hashHexSchema.describe("Block hash from KPM event record"),
+        transactionId: hashHexSchema.describe("kaspa_txid from KPM event record"),
+        expectedHash: hashHexSchema
           .optional()
           .describe("Expected event hash or merkle root to verify against (optional)"),
       },
@@ -566,7 +682,7 @@ Returns:
             type: "text" as const,
             text: JSON.stringify({
               verified: false,
-              error: `Failed to fetch block ${blockHash}: ${(err as Error).message}`,
+              error: `Failed to fetch block ${blockHash}: ${err instanceof Error ? err.message : String(err)}`,
             }, null, 2),
           }],
         };
@@ -660,7 +776,7 @@ Returns:
       description: `Get the current circulating and maximum coin supply of Kaspa.
 
 Returns:
-  - circulatingSompi: current circulating supply in sompi
+  - circulatingSompi: current circulating supply in sompi (a decimal string when it exceeds 2^53, so it is exact)
   - circulatingKas: formatted in KAS
   - maxSompi: maximum supply in sompi
   - maxKas: formatted in KAS`,
